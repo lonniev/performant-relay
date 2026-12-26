@@ -1,0 +1,12 @@
+# Changelog
+
+## 0.1.0 — unreleased
+
+- Phase 1 of PerformantRelay, evolved from tollbooth-relay at ad7d77f.
+- Single hibernatable `RelayDO`; custom domain `performant.tollbooth-dpyc.org`; `workers_dev = false`; no apex or NIP-05 serving.
+- Explicit protocol-kind allowlist.
+- Fixed `RateLimiter.refill()`, which dropped fractional refill progress and starved steady senders.
+- Funded-author billing, unbilled p-tag admission for gift wraps and counterparty replies, per-IP and per-recipient limits, batched metering.
+- Age-based retention pruning that also honors NIP-40 expiration.
+- Relay notices point unfunded keys to `purchase_relay_usage` on the console; there is no unauthenticated pre-purchase probe.
+- Operator NIP-86/NIP-98 management API: `credit_account`, `revoke_account`, `register_child_key`, `unregister_child_key`, `account_status`, `relay_metrics`.
