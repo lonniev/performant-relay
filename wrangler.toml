@@ -1,0 +1,57 @@
+# PerformantRelay data plane — wss://performant.tollbooth-dpyc.org
+# Evolved from lonniev/tollbooth-relay (Nosflare, MIT). Not deployed yet.
+name = "performant-relay"
+account_id = "858dd671dd36a5d62ddb03c1f305c64c"
+compatibility_date = "2025-01-04"
+main = "worker.js"
+
+# Only the relay host. The apex tollbooth-dpyc.org and NIP-05 stay with tollbooth-relay.
+routes = [
+  { pattern = "performant.tollbooth-dpyc.org", custom_domain = true },
+]
+workers_dev = false
+
+# One hibernatable Durable Object (WebSocket Hibernation API) for all connections.
+[[durable_objects.bindings]]
+name = "RELAY_DO"
+class_name = "RelayDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayDO"]
+
+# D1: events plus relay_accounts, registered_keys, credit_grants.
+# Create with: npx wrangler d1 create performant-relay   (then paste the id below)
+[[d1_databases]]
+binding = "RELAY_DATABASE"
+database_name = "performant-relay"
+database_id = "REPLACE_WITH_PERFORMANT_RELAY_D1_ID"
+migrations_dir = "migrations"
+
+# Daily retention pruning at 00:00 UTC.
+[triggers]
+crons = ["0 0 * * *"]
+
+[limits]
+cpu_ms = 300000
+
+[observability.logs]
+enabled = false
+
+[vars]
+# Hex operator pubkey whose NIP-98 signatures authorize the management API. Not a secret.
+OPERATOR_PUBKEY = ""
+# Optional NIP-42 read auth. Off: protocol clients read by #p without AUTH.
+ENABLE_AUTH = "false"
+# 10 sats per 1,000 billed events.
+MSATS_PER_EVENT = "10"
+METERING_FLUSH_INTERVAL_MS = "60000"
+METERING_FLUSH_THRESHOLD = "500"
+ACCOUNT_CACHE_TTL_MS = "15000"
+# Unbilled inbound gift wraps / counterparty replies.
+INBOUND_IP_LIMIT_PER_MIN = "60"
+INBOUND_RECIPIENT_LIMIT_PER_MIN = "120"
+RETENTION_GIFT_WRAP_DAYS = "7"
+RETENTION_DVM_DAYS = "1"
+RETENTION_NWC_INFO_DAYS = "30"
+RETENTION_DEFAULT_DAYS = "7"

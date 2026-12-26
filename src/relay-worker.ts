@@ -1,0 +1,84 @@
+// PerformantRelay data plane: wss://performant.tollbooth-dpyc.org
+// Routes WebSocket clients to the single RelayDO, serves NIP-11, and hosts the
+// operator NIP-86 management API. No apex or NIP-05 duties.
+import { CONSOLE_URL, RELAY_HOST, RELAY_VERSION, resolveConfig } from './config';
+import { RelayDO, INTERNAL_FLUSH_PATH, INTERNAL_METRICS_PATH } from './durable-object';
+import { handleManagement, isManagementRequest, managementPreflight } from './management';
+import { ensureSchema, pruneEvents } from './store';
+import type { Env } from './types';
+
+export { RelayDO };
+
+const RELAY_DO_NAME = 'performant-relay';
+
+function relayStub(env: Env): DurableObjectStub {
+  return env.RELAY_DO.get(env.RELAY_DO.idFromName(RELAY_DO_NAME));
+}
+
+async function relayMetrics(env: Env): Promise<Record<string, any>> {
+  const res = await relayStub(env).fetch(`https://relay-do${INTERNAL_METRICS_PATH}`);
+  return await res.json();
+}
+
+function relayInfo(env: Env) {
+  const cfg = resolveConfig(env);
+  return {
+    name: 'PerformantRelay',
+    description: `Managed, zero-spam Nostr protocol bus for machine-to-machine protocols (NIP-47 NWC, NIP-46 remote signing, NIP-59 gift wraps / Secure Courier, NIP-90 DVMs). Writes require a funded pubkey or a registered child key; counterparty replies to funded recipients are accepted unbilled. Purchase relay usage (a 100-sat trial tranche is enough to start) at ${CONSOLE_URL}.`,
+    contact: 'lonnie-patron@tollbooth-dpyc.org',
+    supported_nips: [1, 9, 11, 40, ...(cfg.authRequired ? [42] : []), 59, 86],
+    software: 'https://github.com/lonniev/performant-relay',
+    version: RELAY_VERSION,
+    limitation: {
+      auth_required: cfg.authRequired,
+      payment_required: true,
+      restricted_writes: true,
+      max_limit: 500,
+    },
+  };
+}
+
+const LANDING = `PerformantRelay — wss://${RELAY_HOST}
+
+A Nostr protocol bus for machine-to-machine protocols. Not a social relay.
+Join or top up: ${CONSOLE_URL}
+`;
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      const url = new URL(request.url);
+      if (url.pathname !== '/') return new Response('Not found', { status: 404 });
+
+      if (request.method === 'OPTIONS' && request.headers.has('Access-Control-Request-Method')) return managementPreflight();
+      if (request.method === 'POST' && isManagementRequest(request)) {
+        return await handleManagement(request, env, { relayMetrics: () => relayMetrics(env) });
+      }
+      if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
+        return await relayStub(env).fetch(request);
+      }
+      if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
+      if ((request.headers.get('Accept') || '').includes('application/nostr+json')) {
+        return new Response(JSON.stringify(relayInfo(env)), {
+          headers: { 'Content-Type': 'application/nostr+json', 'Access-Control-Allow-Origin': '*' },
+        });
+      }
+      return new Response(LANDING, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    } catch (error) {
+      console.error('fetch failed:', error);
+      return new Response('Internal Server Error', { status: 500 });
+    }
+  },
+
+  /** Daily retention: NIP-40 expirations, then per-kind age limits. Also flushes pending usage. */
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    await ensureSchema(env.RELAY_DATABASE);
+    try {
+      await relayStub(env).fetch(`https://relay-do${INTERNAL_FLUSH_PATH}`);
+    } catch (error) {
+      console.error('pre-prune flush failed:', error);
+    }
+    const result = await pruneEvents(env.RELAY_DATABASE, resolveConfig(env).retentionSeconds);
+    console.log(`retention prune: ${result.expired} expired (NIP-40), ${result.byAge} past retention`);
+  },
+};

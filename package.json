@@ -1,0 +1,27 @@
+{
+  "name": "performant-relay",
+  "version": "0.1.0",
+  "main": "worker.js",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/index.ts --bundle --outfile=worker.js --platform=neutral --target=es2020 --format=esm --minify=false --keep-names --external:node:*",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check:bundle": "npm run build && git diff --exit-code -- worker.js",
+    "deploy:dry-run": "wrangler deploy --dry-run --outdir .wrangler-dry-run"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.6.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260101.0",
+    "esbuild": "^0.19.12",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7",
+    "wrangler": "^3.0.0"
+  },
+  "description": "PerformantRelay: managed Nostr protocol bus (evolved from tollbooth-relay / Nosflare, MIT)",
+  "license": "MIT"
+}
