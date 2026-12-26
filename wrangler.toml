@@ -25,7 +25,7 @@ new_sqlite_classes = ["RelayDO"]
 [[d1_databases]]
 binding = "RELAY_DATABASE"
 database_name = "performant-relay"
-database_id = "REPLACE_WITH_PERFORMANT_RELAY_D1_ID"
+database_id = "7a3a9b61-e3fe-4889-956e-e51eb6470500"
 migrations_dir = "migrations"
 
 # Daily retention pruning at 00:00 UTC.
@@ -40,7 +40,7 @@ enabled = false
 
 [vars]
 # Hex operator pubkey whose NIP-98 signatures authorize the management API. Not a secret.
-OPERATOR_PUBKEY = ""
+OPERATOR_PUBKEY = "1f5430d6da53b900d29b3d2c9d08fa63740ec03fbec12f39fbccf80e5d2e59d0"
 # Optional NIP-42 read auth. Off: protocol clients read by #p without AUTH.
 ENABLE_AUTH = "false"
 # 10 sats per 1,000 billed events.
