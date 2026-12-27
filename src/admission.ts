@@ -1,5 +1,6 @@
 // Write admission for the protocol relay.
 //
+//   0. An official Speedometer race ping (kind 24133 signed by OPERATOR_PUBKEY): accept WITHOUT billing.
 //   1. Author is a patron key or a registered child key of a patron:
 //      revoked -> blocked; expired or out of credit -> credits exhausted; else accept and bill the patron.
 //   2. Otherwise, a gift wrap (1059) or counterparty reply (23195, 24133, 6000-7000) whose p tag
@@ -7,7 +8,7 @@
 //      per-recipient limits, so strangers cannot drain or flood a patron.
 //   3. Otherwise: pubkey not funded.
 import {
-  MSG_EXHAUSTED, MSG_NOT_FUNDED, MSG_REVOKED, isCounterpartyReplyKind, pTags, type RelayConfig,
+  MSG_EXHAUSTED, MSG_NOT_FUNDED, MSG_REVOKED, OFFICIAL_RACE_PROBE_KIND, isCounterpartyReplyKind, pTags, type RelayConfig,
 } from './config';
 import { isActive, isExpired, resolveKeys, type ResolvedKey } from './accounts';
 import { FixedWindowLimiter } from './limiter';
@@ -67,6 +68,9 @@ export class AdmissionControl {
   }
 
   async admit(event: NostrEvent, ip: string): Promise<Admission> {
+    if (event.kind === OFFICIAL_RACE_PROBE_KIND && this.config.operatorPubkey !== null && event.pubkey === this.config.operatorPubkey) {
+      return { ok: true, bill: null };
+    }
     const nowSec = Math.floor(this.now() / 1000);
     let author = (await this.resolve([event.pubkey])).get(event.pubkey) ?? null;
 

@@ -1,148 +1,6 @@
 var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
-// src/config.ts
-var RELAY_VERSION = "0.1.0";
-var RELAY_HOST = "performant.tollbooth-dpyc.org";
-var CONSOLE_URL = "https://performantrelay.tollbooth-dpyc.com";
-var WS_ATTACHMENT_LIMIT_BYTES = 16384;
-var RELAY_REGIONS = {
-  enam: { name: "relay-enam", locationHint: "enam" },
-  wnam: { name: "relay-wnam", locationHint: "wnam" },
-  weur: { name: "relay-weur", locationHint: "weur" },
-  apac: { name: "relay-apac", locationHint: "apac" }
-};
-var REGION_ROUTES = [
-  { continent: "NA", maxLon: -100, region: "wnam" },
-  // Rockies and west
-  { continent: "NA", region: "enam" },
-  // Central, East (NYC/Ashburn), Caribbean
-  { continent: "SA", region: "enam" },
-  { continent: "EU", region: "weur" },
-  { continent: "AF", region: "weur" },
-  { continent: "AS", maxLon: 60, region: "weur" },
-  // Middle East, Caucasus
-  { continent: "AS", region: "apac" },
-  { continent: "OC", region: "apac" }
-];
-var DEFAULT_RELAY_REGION = "enam";
-var RELAY_REGION_HEADER = "X-Relay-Region";
-var PEER_BATCH_LIMIT = 100;
-var EPHEMERAL_FORWARD_TTL_MS = 3e4;
-var DELETION_KIND = 5;
-var GIFT_WRAP_KIND = 1059;
-var PROTOCOL_KINDS = [
-  DELETION_KIND,
-  GIFT_WRAP_KIND,
-  13194,
-  // NIP-47 wallet info (replaceable)
-  23194,
-  // NIP-47 request (ephemeral)
-  23195,
-  // NIP-47 response (ephemeral)
-  24133,
-  // NIP-46 Nostr Connect (ephemeral)
-  [5e3, 5999],
-  // NIP-90 job requests
-  [6e3, 6999],
-  // NIP-90 job results
-  7e3
-  // NIP-90 job feedback
-];
-function isProtocolKind(kind) {
-  return PROTOCOL_KINDS.some((k) => typeof k === "number" ? k === kind : kind >= k[0] && kind <= k[1]);
-}
-__name(isProtocolKind, "isProtocolKind");
-function isEphemeralKind(kind) {
-  return kind >= 2e4 && kind < 3e4;
-}
-__name(isEphemeralKind, "isEphemeralKind");
-function isReplaceableKind(kind) {
-  return kind === 0 || kind === 3 || kind >= 1e4 && kind < 2e4;
-}
-__name(isReplaceableKind, "isReplaceableKind");
-function isCounterpartyReplyKind(kind) {
-  return kind === GIFT_WRAP_KIND || kind === 23195 || kind === 24133 || kind >= 6e3 && kind <= 7e3;
-}
-__name(isCounterpartyReplyKind, "isCounterpartyReplyKind");
-var MSG_KIND_NOT_ALLOWED = "blocked: kind not allowed on performant protocol relay";
-var MSG_NOT_FUNDED = `blocked: pubkey not funded \u2014 purchase relay usage at ${CONSOLE_URL.replace("https://", "")}`;
-var MSG_EXHAUSTED = `blocked: credits exhausted \u2014 top up at ${CONSOLE_URL.replace("https://", "")}`;
-var MSG_REVOKED = "blocked: account revoked";
-var EVENT_RATE_LIMIT = { perMinute: 600, burst: 200 };
-var REQ_RATE_LIMIT = { perMinute: 300, burst: 100 };
-var perMs = /* @__PURE__ */ __name((perMinute) => perMinute / 6e4, "perMs");
-var DEFAULT_MSATS_PER_EVENT = 10;
-var DEFAULT_FLUSH_INTERVAL_MS = 6e4;
-var DEFAULT_FLUSH_THRESHOLD = 500;
-var DEFAULT_ACCOUNT_CACHE_TTL_MS = 15e3;
-var DEFAULT_INBOUND_IP_LIMIT_PER_MIN = 60;
-var DEFAULT_INBOUND_RECIPIENT_LIMIT_PER_MIN = 120;
-var DEFAULT_RETENTION_DAYS = {
-  giftWrap: 7,
-  // 1059
-  dvm: 1,
-  // 5000-7000
-  nwcInfo: 30,
-  // 13194
-  other: 7
-  // kind 5 deletions
-};
-var AUTH_TIMEOUT_MS = 6e5;
-var MAX_QUERY_LIMIT = 500;
-function num(value, fallback, min = 0) {
-  if (value === void 0 || value.trim() === "")
-    return fallback;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= min ? n : fallback;
-}
-__name(num, "num");
-function flag(value, fallback) {
-  if (value === void 0 || value.trim() === "")
-    return fallback;
-  return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
-}
-__name(flag, "flag");
-var DAY = 86400;
-function resolveConfig(env) {
-  const e = env ?? {};
-  return {
-    authRequired: flag(e.ENABLE_AUTH, false),
-    msatsPerEvent: num(e.MSATS_PER_EVENT, DEFAULT_MSATS_PER_EVENT),
-    flushIntervalMs: num(e.METERING_FLUSH_INTERVAL_MS, DEFAULT_FLUSH_INTERVAL_MS, 1e3),
-    flushThreshold: num(e.METERING_FLUSH_THRESHOLD, DEFAULT_FLUSH_THRESHOLD, 1),
-    accountCacheTtlMs: num(e.ACCOUNT_CACHE_TTL_MS, DEFAULT_ACCOUNT_CACHE_TTL_MS),
-    inboundIpLimitPerMin: num(e.INBOUND_IP_LIMIT_PER_MIN, DEFAULT_INBOUND_IP_LIMIT_PER_MIN, 1),
-    inboundRecipientLimitPerMin: num(e.INBOUND_RECIPIENT_LIMIT_PER_MIN, DEFAULT_INBOUND_RECIPIENT_LIMIT_PER_MIN, 1),
-    retentionSeconds: {
-      giftWrap: num(e.RETENTION_GIFT_WRAP_DAYS, DEFAULT_RETENTION_DAYS.giftWrap) * DAY,
-      dvm: num(e.RETENTION_DVM_DAYS, DEFAULT_RETENTION_DAYS.dvm) * DAY,
-      nwcInfo: num(e.RETENTION_NWC_INFO_DAYS, DEFAULT_RETENTION_DAYS.nwcInfo) * DAY,
-      other: num(e.RETENTION_DEFAULT_DAYS, DEFAULT_RETENTION_DAYS.other) * DAY
-    }
-  };
-}
-__name(resolveConfig, "resolveConfig");
-function expirationOf(tags) {
-  for (const t of tags) {
-    if (Array.isArray(t) && t[0] === "expiration" && typeof t[1] === "string" && /^\d+$/.test(t[1])) {
-      return Number(t[1]);
-    }
-  }
-  return null;
-}
-__name(expirationOf, "expirationOf");
-function pTags(tags) {
-  const out = /* @__PURE__ */ new Set();
-  for (const t of tags) {
-    if (Array.isArray(t) && t[0] === "p" && typeof t[1] === "string" && /^[0-9a-fA-F]{64}$/.test(t[1])) {
-      out.add(t[1].toLowerCase());
-    }
-  }
-  return [...out];
-}
-__name(pTags, "pTags");
-
 // node_modules/@noble/hashes/esm/crypto.js
 var crypto2 = typeof globalThis === "object" && "crypto" in globalThis ? globalThis.crypto : void 0;
 
@@ -2605,9 +2463,9 @@ function lift_x(x) {
   return p;
 }
 __name(lift_x, "lift_x");
-var num2 = bytesToNumberBE;
+var num = bytesToNumberBE;
 function challenge(...args) {
-  return Pointk1.Fn.create(num2(taggedHash("BIP0340/challenge", ...args)));
+  return Pointk1.Fn.create(num(taggedHash("BIP0340/challenge", ...args)));
 }
 __name(challenge, "challenge");
 function schnorrGetPublicKey(secretKey) {
@@ -2619,7 +2477,7 @@ function schnorrSign(message, secretKey, auxRand = randomBytes(32)) {
   const m = ensureBytes("message", message);
   const { bytes: px, scalar: d } = schnorrGetExtPubKey(secretKey);
   const a = ensureBytes("auxRand", auxRand, 32);
-  const t = Fn.toBytes(d ^ num2(taggedHash("BIP0340/aux", a)));
+  const t = Fn.toBytes(d ^ num(taggedHash("BIP0340/aux", a)));
   const rand = taggedHash("BIP0340/nonce", t, px, m);
   const { bytes: rx, scalar: k } = schnorrGetExtPubKey(rand);
   const e = challenge(rx, px, m);
@@ -2637,11 +2495,11 @@ function schnorrVerify(signature, message, publicKey) {
   const m = ensureBytes("message", message);
   const pub = ensureBytes("publicKey", publicKey, 32);
   try {
-    const P = lift_x(num2(pub));
-    const r = num2(sig.subarray(0, 32));
+    const P = lift_x(num(pub));
+    const r = num(sig.subarray(0, 32));
     if (!inRange(r, _1n5, secp256k1_CURVE.p))
       return false;
-    const s = num2(sig.subarray(32, 64));
+    const s = num(sig.subarray(32, 64));
     if (!inRange(s, _1n5, secp256k1_CURVE.n))
       return false;
     const e = challenge(Fn.toBytes(r), pointToBytes(P), m);
@@ -2730,6 +2588,155 @@ async function verifyEventSignature(event) {
   }
 }
 __name(verifyEventSignature, "verifyEventSignature");
+
+// src/config.ts
+var RELAY_VERSION = "0.1.0";
+var RELAY_HOST = "performant.tollbooth-dpyc.org";
+var CONSOLE_URL = "https://performantrelay.tollbooth-dpyc.com";
+var WS_ATTACHMENT_LIMIT_BYTES = 16384;
+var RELAY_REGIONS = {
+  enam: { name: "relay-enam", locationHint: "enam" },
+  wnam: { name: "relay-wnam", locationHint: "wnam" },
+  weur: { name: "relay-weur", locationHint: "weur" },
+  apac: { name: "relay-apac", locationHint: "apac" }
+};
+var REGION_ROUTES = [
+  { continent: "NA", maxLon: -100, region: "wnam" },
+  // Rockies and west
+  { continent: "NA", region: "enam" },
+  // Central, East (NYC/Ashburn), Caribbean
+  { continent: "SA", region: "enam" },
+  { continent: "EU", region: "weur" },
+  { continent: "AF", region: "weur" },
+  { continent: "AS", maxLon: 60, region: "weur" },
+  // Middle East, Caucasus
+  { continent: "AS", region: "apac" },
+  { continent: "OC", region: "apac" }
+];
+var DEFAULT_RELAY_REGION = "enam";
+var RELAY_REGION_HEADER = "X-Relay-Region";
+var PEER_BATCH_LIMIT = 100;
+var EPHEMERAL_FORWARD_TTL_MS = 3e4;
+var DELETION_KIND = 5;
+var GIFT_WRAP_KIND = 1059;
+var PROTOCOL_KINDS = [
+  DELETION_KIND,
+  GIFT_WRAP_KIND,
+  13194,
+  // NIP-47 wallet info (replaceable)
+  23194,
+  // NIP-47 request (ephemeral)
+  23195,
+  // NIP-47 response (ephemeral)
+  24133,
+  // NIP-46 Nostr Connect (ephemeral)
+  [5e3, 5999],
+  // NIP-90 job requests
+  [6e3, 6999],
+  // NIP-90 job results
+  7e3
+  // NIP-90 job feedback
+];
+function isProtocolKind(kind) {
+  return PROTOCOL_KINDS.some((k) => typeof k === "number" ? k === kind : kind >= k[0] && kind <= k[1]);
+}
+__name(isProtocolKind, "isProtocolKind");
+function isEphemeralKind(kind) {
+  return kind >= 2e4 && kind < 3e4;
+}
+__name(isEphemeralKind, "isEphemeralKind");
+function isReplaceableKind(kind) {
+  return kind === 0 || kind === 3 || kind >= 1e4 && kind < 2e4;
+}
+__name(isReplaceableKind, "isReplaceableKind");
+function isCounterpartyReplyKind(kind) {
+  return kind === GIFT_WRAP_KIND || kind === 23195 || kind === 24133 || kind >= 6e3 && kind <= 7e3;
+}
+__name(isCounterpartyReplyKind, "isCounterpartyReplyKind");
+var OFFICIAL_RACE_PROBE_KIND = 24133;
+var MSG_KIND_NOT_ALLOWED = "blocked: kind not allowed on performant protocol relay";
+var MSG_NOT_FUNDED = `blocked: pubkey not funded \u2014 purchase relay usage at ${CONSOLE_URL.replace("https://", "")}`;
+var MSG_EXHAUSTED = `blocked: credits exhausted \u2014 top up at ${CONSOLE_URL.replace("https://", "")}`;
+var MSG_REVOKED = "blocked: account revoked";
+var EVENT_RATE_LIMIT = { perMinute: 600, burst: 200 };
+var REQ_RATE_LIMIT = { perMinute: 300, burst: 100 };
+var perMs = /* @__PURE__ */ __name((perMinute) => perMinute / 6e4, "perMs");
+var DEFAULT_MSATS_PER_EVENT = 10;
+var DEFAULT_FLUSH_INTERVAL_MS = 6e4;
+var DEFAULT_FLUSH_THRESHOLD = 500;
+var DEFAULT_ACCOUNT_CACHE_TTL_MS = 15e3;
+var DEFAULT_INBOUND_IP_LIMIT_PER_MIN = 60;
+var DEFAULT_INBOUND_RECIPIENT_LIMIT_PER_MIN = 120;
+var DEFAULT_RETENTION_DAYS = {
+  giftWrap: 7,
+  // 1059
+  dvm: 1,
+  // 5000-7000
+  nwcInfo: 30,
+  // 13194
+  other: 7
+  // kind 5 deletions
+};
+var AUTH_TIMEOUT_MS = 6e5;
+var MAX_QUERY_LIMIT = 500;
+function operatorPubkey(env) {
+  const v = (env?.OPERATOR_PUBKEY || "").trim().toLowerCase();
+  return HEX64.test(v) ? v : null;
+}
+__name(operatorPubkey, "operatorPubkey");
+function num2(value, fallback, min = 0) {
+  if (value === void 0 || value.trim() === "")
+    return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+}
+__name(num2, "num");
+function flag(value, fallback) {
+  if (value === void 0 || value.trim() === "")
+    return fallback;
+  return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+}
+__name(flag, "flag");
+var DAY = 86400;
+function resolveConfig(env) {
+  const e = env ?? {};
+  return {
+    authRequired: flag(e.ENABLE_AUTH, false),
+    msatsPerEvent: num2(e.MSATS_PER_EVENT, DEFAULT_MSATS_PER_EVENT),
+    flushIntervalMs: num2(e.METERING_FLUSH_INTERVAL_MS, DEFAULT_FLUSH_INTERVAL_MS, 1e3),
+    flushThreshold: num2(e.METERING_FLUSH_THRESHOLD, DEFAULT_FLUSH_THRESHOLD, 1),
+    accountCacheTtlMs: num2(e.ACCOUNT_CACHE_TTL_MS, DEFAULT_ACCOUNT_CACHE_TTL_MS),
+    inboundIpLimitPerMin: num2(e.INBOUND_IP_LIMIT_PER_MIN, DEFAULT_INBOUND_IP_LIMIT_PER_MIN, 1),
+    inboundRecipientLimitPerMin: num2(e.INBOUND_RECIPIENT_LIMIT_PER_MIN, DEFAULT_INBOUND_RECIPIENT_LIMIT_PER_MIN, 1),
+    retentionSeconds: {
+      giftWrap: num2(e.RETENTION_GIFT_WRAP_DAYS, DEFAULT_RETENTION_DAYS.giftWrap) * DAY,
+      dvm: num2(e.RETENTION_DVM_DAYS, DEFAULT_RETENTION_DAYS.dvm) * DAY,
+      nwcInfo: num2(e.RETENTION_NWC_INFO_DAYS, DEFAULT_RETENTION_DAYS.nwcInfo) * DAY,
+      other: num2(e.RETENTION_DEFAULT_DAYS, DEFAULT_RETENTION_DAYS.other) * DAY
+    },
+    operatorPubkey: operatorPubkey(e)
+  };
+}
+__name(resolveConfig, "resolveConfig");
+function expirationOf(tags) {
+  for (const t of tags) {
+    if (Array.isArray(t) && t[0] === "expiration" && typeof t[1] === "string" && /^\d+$/.test(t[1])) {
+      return Number(t[1]);
+    }
+  }
+  return null;
+}
+__name(expirationOf, "expirationOf");
+function pTags(tags) {
+  const out = /* @__PURE__ */ new Set();
+  for (const t of tags) {
+    if (Array.isArray(t) && t[0] === "p" && typeof t[1] === "string" && /^[0-9a-fA-F]{64}$/.test(t[1])) {
+      out.add(t[1].toLowerCase());
+    }
+  }
+  return [...out];
+}
+__name(pTags, "pTags");
 
 // src/types.ts
 var _RateLimiter = class _RateLimiter {
@@ -2855,16 +2862,16 @@ __name(aggregateRegions, "aggregateRegions");
 var LEADERBOARD_SIZE = 5;
 var LEADERBOARD_WINDOW_SECONDS = 30 * 86400;
 var PING_COUNTS = [5, 10, 20];
-var MIN_ROUND_TRIP_MS = 5;
 var MAX_ROUND_TRIP_MS = 5e3;
 var MAX_RESULTS_PER_SUBMISSION = 4;
 var SUBMISSIONS_PER_WINDOW = 12;
 var SUBMISSION_WINDOW_SECONDS = 3600;
 var MAX_URL_LENGTH = 200;
+var MAX_VANTAGE_LENGTH = 80;
 var LEADERBOARD_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS race_leaderboard (
     relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
-    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
+    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL, vantage TEXT)`,
   `CREATE TABLE IF NOT EXISTS race_submitters (
     pubkey TEXT PRIMARY KEY, window_start INTEGER NOT NULL, submissions INTEGER NOT NULL)`
 ];
@@ -2910,8 +2917,6 @@ function checkResult(raw) {
     samples.push(ms);
   }
   const p50 = percentile(samples, 50);
-  if (p50 < MIN_ROUND_TRIP_MS)
-    return { error: `${url}: a round-trip p50 under ${MIN_ROUND_TRIP_MS} ms is not plausible` };
   return { relay_url: url, p50_ms: round1(p50), pings: samples.length };
 }
 __name(checkResult, "checkResult");
@@ -2931,43 +2936,57 @@ function checkSubmission(results) {
   return checked;
 }
 __name(checkSubmission, "checkSubmission");
+function checkVantage(value) {
+  const v = typeof value === "string" ? value.trim() : "";
+  if (!v || v.length > MAX_VANTAGE_LENGTH || /[\u0000-\u001f\u007f]/.test(v)) {
+    return { error: `vantage must be a printable label of 1 to ${MAX_VANTAGE_LENGTH} characters` };
+  }
+  return v;
+}
+__name(checkVantage, "checkVantage");
 function pruneStatements(db, now) {
   return [
     db.prepare("DELETE FROM race_leaderboard WHERE recorded_at < ?").bind(now - LEADERBOARD_WINDOW_SECONDS),
     db.prepare(
-      "DELETE FROM race_leaderboard WHERE relay_url NOT IN (SELECT relay_url FROM race_leaderboard ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?)"
+      `DELETE FROM race_leaderboard WHERE vantage IS NOT NULL AND relay_url NOT IN
+         (SELECT relay_url FROM race_leaderboard WHERE vantage IS NOT NULL ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?)`
     ).bind(LEADERBOARD_SIZE)
   ];
 }
 __name(pruneStatements, "pruneStatements");
 async function topLeaderboard(db, now) {
   const { results } = await db.prepare(
-    "SELECT relay_url, p50_ms, pings, submitter_pubkey, recorded_at FROM race_leaderboard WHERE recorded_at >= ? ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?"
+    `SELECT relay_url, p50_ms, pings, submitter_pubkey, recorded_at, vantage FROM race_leaderboard
+     WHERE vantage IS NOT NULL AND recorded_at >= ? ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?`
   ).bind(now - LEADERBOARD_WINDOW_SECONDS, LEADERBOARD_SIZE).all();
   return (results ?? []).map((row, i) => ({ rank: i + 1, ...row }));
 }
 __name(topLeaderboard, "topLeaderboard");
-async function submitResults(db, submitter, results, now) {
+async function recordResults(db, submitter, vantage, results, now) {
+  const where = checkVantage(vantage);
+  if (typeof where !== "string")
+    return { ok: false, error: where.error };
   const checked = checkSubmission(results);
   if ("error" in checked)
     return { ok: false, error: checked.error };
   const seen = await db.prepare("SELECT window_start, submissions FROM race_submitters WHERE pubkey = ?").bind(submitter).first();
   const inWindow = seen !== null && seen.window_start > now - SUBMISSION_WINDOW_SECONDS;
   if (inWindow && seen.submissions >= SUBMISSIONS_PER_WINDOW) {
-    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} race submissions per hour per npub` };
+    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} official races recorded per hour per npub` };
   }
   const cutoff = now - LEADERBOARD_WINDOW_SECONDS;
   await db.batch([
     inWindow ? db.prepare("UPDATE race_submitters SET submissions = submissions + 1 WHERE pubkey = ?").bind(submitter) : db.prepare(
       "INSERT INTO race_submitters (pubkey, window_start, submissions) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO UPDATE SET window_start = excluded.window_start, submissions = 1"
     ).bind(submitter, now),
-    // One row per relay: a new result replaces the relay's row only when it is faster, or the old one aged out.
+    // One row per relay: a new result replaces the relay's row only when it is faster, the old one
+    // aged out, or the old one is a pre-official browser result.
     ...checked.map((c) => db.prepare(
-      `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at, vantage) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(relay_url) DO UPDATE SET p50_ms = excluded.p50_ms, pings = excluded.pings,
-         submitter_pubkey = excluded.submitter_pubkey, recorded_at = excluded.recorded_at
-       WHERE excluded.p50_ms < race_leaderboard.p50_ms OR race_leaderboard.recorded_at < ?`
-    ).bind(c.relay_url, c.p50_ms, c.pings, submitter, now, cutoff)),
+         submitter_pubkey = excluded.submitter_pubkey, recorded_at = excluded.recorded_at, vantage = excluded.vantage
+       WHERE excluded.p50_ms < race_leaderboard.p50_ms OR race_leaderboard.recorded_at < ? OR race_leaderboard.vantage IS NULL`
+    ).bind(c.relay_url, c.p50_ms, c.pings, submitter, now, where, cutoff)),
     ...pruneStatements(db, now)
   ]);
   const board = await topLeaderboard(db, now);
@@ -2976,7 +2995,7 @@ async function submitResults(db, submitter, results, now) {
     ranked[c.relay_url] = board.find((e) => e.relay_url === c.relay_url && e.recorded_at === now && e.submitter_pubkey === submitter)?.rank ?? null;
   return { ok: true, board, ranked };
 }
-__name(submitResults, "submitResults");
+__name(recordResults, "recordResults");
 async function pruneLeaderboard(db, now) {
   await db.batch([
     ...pruneStatements(db, now),
@@ -3706,6 +3725,9 @@ var _AdmissionControl = class _AdmissionControl {
     return this.pendingFor(patron) * this.config.msatsPerEvent;
   }
   async admit(event, ip) {
+    if (event.kind === OFFICIAL_RACE_PROBE_KIND && this.config.operatorPubkey !== null && event.pubkey === this.config.operatorPubkey) {
+      return { ok: true, bill: null };
+    }
     const nowSec = Math.floor(this.now() / 1e3);
     let author = (await this.resolve([event.pubkey])).get(event.pubkey) ?? null;
     if (author) {
@@ -4667,7 +4689,7 @@ var MANAGEMENT_METHODS = [
   "unregister_child_key",
   "account_status",
   "relay_metrics",
-  "leaderboard_submit",
+  "leaderboard_record",
   "leaderboard_top"
 ];
 var CORS = {
@@ -4699,8 +4721,8 @@ var isErr = /* @__PURE__ */ __name((v) => typeof v === "object" && v !== null &&
 async function handleManagement(request, env, deps) {
   if (request.method !== "POST")
     return rpc({ error: "method not allowed" }, 405);
-  const operator = (env.OPERATOR_PUBKEY || "").trim().toLowerCase();
-  if (!HEX64.test(operator))
+  const operator = operatorPubkey(env);
+  if (!operator)
     return rpc({ error: "management API disabled: OPERATOR_PUBKEY is not configured" }, 503);
   const body = new Uint8Array(await request.arrayBuffer());
   if (body.byteLength > MAX_BODY_BYTES)
@@ -4830,11 +4852,11 @@ async function dispatch(method, params, db, now, deps) {
         }
       };
     }
-    case "leaderboard_submit": {
+    case "leaderboard_record": {
       const submitter = pubkeyParam(params, 0, "submitter_pubkey");
       if (isErr(submitter))
         return submitter;
-      const r = await submitResults(db, submitter, params[1], now);
+      const r = await recordResults(db, submitter, params[1], params[2], now);
       return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
     }
     case "leaderboard_top":

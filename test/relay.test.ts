@@ -158,6 +158,26 @@ describe('NIP-59 admission by p tag and anti-drain', () => {
     }
   });
 
+  it('admits official race pings signed by the operator key, unbilled, and nothing else of the operator\'s', async () => {
+    const { db, relay, client } = await setup({ OPERATOR_PUBKEY: operator.pk });
+    await client.send(['EVENT', signEvent(operator.sk, 24133, [['p', operator.pk]], 'official race ping 1')]);
+    expect(client.lastOk()?.[0]).toBe(true);
+    expect(relay.meter.totalPending()).toBe(0);
+    expect(countEvents(db)).toBe(0);
+    // Only the probe kind: another operator-signed event is admitted by the usual rules (here: unfunded).
+    await client.send(['EVENT', signEvent(operator.sk, 23194, [['p', operator.pk]])]);
+    expect(client.lastOk()).toEqual([false, MSG_NOT_FUNDED]);
+    // The same ping from any other key is an unfunded stranger's.
+    await client.send(['EVENT', signEvent(stranger.sk, 24133, [['p', stranger.pk]])]);
+    expect(client.lastOk()).toEqual([false, MSG_NOT_FUNDED]);
+  });
+
+  it('admits no operator pings when OPERATOR_PUBKEY is not configured', async () => {
+    const { client } = await setup();
+    await client.send(['EVENT', signEvent(operator.sk, 24133, [['p', operator.pk]])]);
+    expect(client.lastOk()).toEqual([false, MSG_NOT_FUNDED]);
+  });
+
   it('does not admit unfunded NWC requests or DVM job requests by p tag', async () => {
     const { db, client } = await setup();
     await credit(db, patron.pk, 1);
