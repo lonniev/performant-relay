@@ -85,12 +85,6 @@ export class HotEventStore {
     return first(this.sql, 'SELECT value FROM hot_meta WHERE key = ?', HYDRATED_KEY)?.value === '1';
   }
 
-  /** Forget the hydration mark so the next hydration re-imports D1 (INSERT OR IGNORE keeps local rows). */
-  markUnhydrated(): void {
-    this.init();
-    run(this.sql, 'DELETE FROM hot_meta WHERE key = ?', HYDRATED_KEY);
-  }
-
   markHydrated(): void {
     this.init();
     run(this.sql, 'INSERT OR REPLACE INTO hot_meta (key, value) VALUES (?, ?)', HYDRATED_KEY, '1');
