@@ -2,6 +2,7 @@
 
 ## 0.1.0 — unreleased
 
+- Speedometer leaderboard: `leaderboard_submit` and `leaderboard_top` management methods keep only the best browser-measured round-trip p50 per relay, top 5, from the last 30 days. Each submission is pruned on write and again by the daily cron; p50 is recomputed from the raw per-ping round trips, only 100%-delivered results with 5, 10 or 20 pings between 5 ms and 5 s are accepted, and each npub may submit 12 races per hour. Adds `migrations/0002_race_leaderboard.sql` (also created at runtime by `ensureSchema`).
 - Cut EVENT/REQ latency by serving reads and writes from `RelayDO` SQLite, fanning out immediately, and archiving to D1 with `waitUntil`. Cold start hydrates non-expired D1 events once; retention still prunes the hot store.
 - Keep live subscriptions in memory and in the WebSocket attachment when they fit, writing `subs:<session>` only when the set spills past the attachment limit.
 - Cache unfunded pubkey misses across the 15 s admission TTL, including through metering-flush invalidation, and skip hot-path `ensureSchema` unless D1 reports a missing table.

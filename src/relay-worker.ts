@@ -5,6 +5,7 @@ import {
   CONSOLE_URL, RELAY_DO_LOCATION_HINT, RELAY_DO_NAME, RELAY_HOST, RELAY_VERSION, resolveConfig,
 } from './config';
 import { RelayDO, INTERNAL_FLUSH_PATH, INTERNAL_METRICS_PATH, INTERNAL_PRUNE_PATH } from './durable-object';
+import { pruneLeaderboard } from './leaderboard';
 import { handleManagement, isManagementRequest, managementPreflight } from './management';
 import { ensureSchema, pruneEvents } from './store';
 import type { Env } from './types';
@@ -101,7 +102,7 @@ export default {
     }
   },
 
-  /** Daily retention: NIP-40 expirations, then per-kind age limits. Also flushes pending usage. */
+  /** Daily retention: NIP-40 expirations, then per-kind age limits, then the leaderboard. Also flushes pending usage. */
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
     await ensureSchema(env.RELAY_DATABASE);
     try {
@@ -116,5 +117,10 @@ export default {
     }
     const result = await pruneEvents(env.RELAY_DATABASE, resolveConfig(env).retentionSeconds);
     console.log(`retention prune: ${result.expired} expired (NIP-40), ${result.byAge} past retention`);
+    try {
+      await pruneLeaderboard(env.RELAY_DATABASE, Math.floor(Date.now() / 1000));
+    } catch (error) {
+      console.error('leaderboard prune failed:', error);
+    }
   },
 };

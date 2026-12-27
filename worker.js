@@ -2744,6 +2744,172 @@ var _RateLimiter = class _RateLimiter {
 __name(_RateLimiter, "RateLimiter");
 var RateLimiter = _RateLimiter;
 
+// src/metrics.ts
+function percentile(samples, p) {
+  if (samples.length === 0)
+    return null;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const rank = Math.ceil(p / 100 * sorted.length);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))];
+}
+__name(percentile, "percentile");
+var _RelayMetrics = class _RelayMetrics {
+  constructor(capacity = 2048) {
+    this.capacity = capacity;
+    this.samples = [];
+    this.next = 0;
+    this.counters = { accepted: 0, billed: 0, inbound_unbilled: 0, rejected: 0 };
+  }
+  recordLatency(ms) {
+    if (this.samples.length < this.capacity)
+      this.samples.push(ms);
+    else {
+      this.samples[this.next] = ms;
+      this.next = (this.next + 1) % this.capacity;
+    }
+  }
+  latency() {
+    const round = /* @__PURE__ */ __name((v) => v === null ? null : Math.round(v * 100) / 100, "round");
+    return { samples: this.samples.length, p50_ms: round(percentile(this.samples, 50)), p95_ms: round(percentile(this.samples, 95)) };
+  }
+};
+__name(_RelayMetrics, "RelayMetrics");
+var RelayMetrics = _RelayMetrics;
+
+// src/leaderboard.ts
+var LEADERBOARD_SIZE = 5;
+var LEADERBOARD_WINDOW_SECONDS = 30 * 86400;
+var PING_COUNTS = [5, 10, 20];
+var MIN_ROUND_TRIP_MS = 5;
+var MAX_ROUND_TRIP_MS = 5e3;
+var MAX_RESULTS_PER_SUBMISSION = 4;
+var SUBMISSIONS_PER_WINDOW = 12;
+var SUBMISSION_WINDOW_SECONDS = 3600;
+var MAX_URL_LENGTH = 200;
+var LEADERBOARD_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS race_leaderboard (
+    relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
+    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS race_submitters (
+    pubkey TEXT PRIMARY KEY, window_start INTEGER NOT NULL, submissions INTEGER NOT NULL)`
+];
+function normalizeRelayUrl(value) {
+  if (typeof value !== "string" || value.length > MAX_URL_LENGTH)
+    return null;
+  let u;
+  try {
+    u = new URL(value.trim());
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "wss:" || !u.hostname || u.username || u.password || u.search || u.hash)
+    return null;
+  if (u.hostname.endsWith(".onion"))
+    return null;
+  const port = u.port && u.port !== "443" ? `:${u.port}` : "";
+  const path = u.pathname.replace(/\/+$/, "");
+  return `wss://${u.hostname.toLowerCase()}${port}${path}`;
+}
+__name(normalizeRelayUrl, "normalizeRelayUrl");
+var round1 = /* @__PURE__ */ __name((ms) => Math.round(ms * 10) / 10, "round1");
+function checkResult(raw) {
+  if (!raw || typeof raw !== "object")
+    return { error: "each result must be an object" };
+  const r = raw;
+  const url = normalizeRelayUrl(r.relay_url);
+  if (!url)
+    return { error: "relay_url must be a wss:// relay URL" };
+  if (!Number.isInteger(r.attempted) || !PING_COUNTS.includes(r.attempted)) {
+    return { error: `${url}: attempted must be one of ${PING_COUNTS.join(", ")}` };
+  }
+  if (!Array.isArray(r.deliver_ms))
+    return { error: `${url}: deliver_ms must list every delivered ping` };
+  if (r.deliver_ms.length !== r.attempted) {
+    return { error: `${url}: only results that delivered every attempted ping are eligible` };
+  }
+  const samples = [];
+  for (const ms of r.deliver_ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0 || ms > MAX_ROUND_TRIP_MS) {
+      return { error: `${url}: every round trip must be between 0 and ${MAX_ROUND_TRIP_MS} ms` };
+    }
+    samples.push(ms);
+  }
+  const p50 = percentile(samples, 50);
+  if (p50 < MIN_ROUND_TRIP_MS)
+    return { error: `${url}: a round-trip p50 under ${MIN_ROUND_TRIP_MS} ms is not plausible` };
+  return { relay_url: url, p50_ms: round1(p50), pings: samples.length };
+}
+__name(checkResult, "checkResult");
+function checkSubmission(results) {
+  if (!Array.isArray(results) || results.length === 0 || results.length > MAX_RESULTS_PER_SUBMISSION) {
+    return { error: `results must list 1 to ${MAX_RESULTS_PER_SUBMISSION} relay results` };
+  }
+  const checked = [];
+  for (const raw of results) {
+    const c = checkResult(raw);
+    if ("error" in c)
+      return c;
+    if (checked.some((x) => x.relay_url === c.relay_url))
+      return { error: `${c.relay_url} appears twice in one race` };
+    checked.push(c);
+  }
+  return checked;
+}
+__name(checkSubmission, "checkSubmission");
+function pruneStatements(db, now) {
+  return [
+    db.prepare("DELETE FROM race_leaderboard WHERE recorded_at < ?").bind(now - LEADERBOARD_WINDOW_SECONDS),
+    db.prepare(
+      "DELETE FROM race_leaderboard WHERE relay_url NOT IN (SELECT relay_url FROM race_leaderboard ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?)"
+    ).bind(LEADERBOARD_SIZE)
+  ];
+}
+__name(pruneStatements, "pruneStatements");
+async function topLeaderboard(db, now) {
+  const { results } = await db.prepare(
+    "SELECT relay_url, p50_ms, pings, submitter_pubkey, recorded_at FROM race_leaderboard WHERE recorded_at >= ? ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?"
+  ).bind(now - LEADERBOARD_WINDOW_SECONDS, LEADERBOARD_SIZE).all();
+  return (results ?? []).map((row, i) => ({ rank: i + 1, ...row }));
+}
+__name(topLeaderboard, "topLeaderboard");
+async function submitResults(db, submitter, results, now) {
+  const checked = checkSubmission(results);
+  if ("error" in checked)
+    return { ok: false, error: checked.error };
+  const seen = await db.prepare("SELECT window_start, submissions FROM race_submitters WHERE pubkey = ?").bind(submitter).first();
+  const inWindow = seen !== null && seen.window_start > now - SUBMISSION_WINDOW_SECONDS;
+  if (inWindow && seen.submissions >= SUBMISSIONS_PER_WINDOW) {
+    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} race submissions per hour per npub` };
+  }
+  const cutoff = now - LEADERBOARD_WINDOW_SECONDS;
+  await db.batch([
+    inWindow ? db.prepare("UPDATE race_submitters SET submissions = submissions + 1 WHERE pubkey = ?").bind(submitter) : db.prepare(
+      "INSERT INTO race_submitters (pubkey, window_start, submissions) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO UPDATE SET window_start = excluded.window_start, submissions = 1"
+    ).bind(submitter, now),
+    // One row per relay: a new result replaces the relay's row only when it is faster, or the old one aged out.
+    ...checked.map((c) => db.prepare(
+      `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(relay_url) DO UPDATE SET p50_ms = excluded.p50_ms, pings = excluded.pings,
+         submitter_pubkey = excluded.submitter_pubkey, recorded_at = excluded.recorded_at
+       WHERE excluded.p50_ms < race_leaderboard.p50_ms OR race_leaderboard.recorded_at < ?`
+    ).bind(c.relay_url, c.p50_ms, c.pings, submitter, now, cutoff)),
+    ...pruneStatements(db, now)
+  ]);
+  const board = await topLeaderboard(db, now);
+  const ranked = {};
+  for (const c of checked)
+    ranked[c.relay_url] = board.find((e) => e.relay_url === c.relay_url && e.recorded_at === now && e.submitter_pubkey === submitter)?.rank ?? null;
+  return { ok: true, board, ranked };
+}
+__name(submitResults, "submitResults");
+async function pruneLeaderboard(db, now) {
+  await db.batch([
+    ...pruneStatements(db, now),
+    db.prepare("DELETE FROM race_submitters WHERE window_start <= ?").bind(now - SUBMISSION_WINDOW_SECONDS)
+  ]);
+}
+__name(pruneLeaderboard, "pruneLeaderboard");
+
 // src/store.ts
 var SCHEMA = [
   `CREATE TABLE IF NOT EXISTS events (
@@ -2764,7 +2930,8 @@ var SCHEMA = [
     pubkey TEXT PRIMARY KEY, patron_pubkey TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS idx_registered_keys_patron ON registered_keys(patron_pubkey)`,
   `CREATE TABLE IF NOT EXISTS credit_grants (
-    grant_id TEXT PRIMARY KEY, patron_pubkey TEXT NOT NULL, amount_sats INTEGER NOT NULL, created_at INTEGER NOT NULL)`
+    grant_id TEXT PRIMARY KEY, patron_pubkey TEXT NOT NULL, amount_sats INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
+  ...LEADERBOARD_SCHEMA
 ];
 var schemaReady = /* @__PURE__ */ new WeakMap();
 function ensureSchema(db) {
@@ -3530,38 +3697,6 @@ var _CreditMeter = class _CreditMeter {
 __name(_CreditMeter, "CreditMeter");
 var CreditMeter = _CreditMeter;
 
-// src/metrics.ts
-function percentile(samples, p) {
-  if (samples.length === 0)
-    return null;
-  const sorted = [...samples].sort((a, b) => a - b);
-  const rank = Math.ceil(p / 100 * sorted.length);
-  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))];
-}
-__name(percentile, "percentile");
-var _RelayMetrics = class _RelayMetrics {
-  constructor(capacity = 2048) {
-    this.capacity = capacity;
-    this.samples = [];
-    this.next = 0;
-    this.counters = { accepted: 0, billed: 0, inbound_unbilled: 0, rejected: 0 };
-  }
-  recordLatency(ms) {
-    if (this.samples.length < this.capacity)
-      this.samples.push(ms);
-    else {
-      this.samples[this.next] = ms;
-      this.next = (this.next + 1) % this.capacity;
-    }
-  }
-  latency() {
-    const round = /* @__PURE__ */ __name((v) => v === null ? null : Math.round(v * 100) / 100, "round");
-    return { samples: this.samples.length, p50_ms: round(percentile(this.samples, 50)), p95_ms: round(percentile(this.samples, 95)) };
-  }
-};
-__name(_RelayMetrics, "RelayMetrics");
-var RelayMetrics = _RelayMetrics;
-
 // src/durable-object.ts
 var STARTED_KEY = "metrics:started_at";
 var COUNTERS_KEY = "metrics:counters";
@@ -4199,7 +4334,9 @@ var MANAGEMENT_METHODS = [
   "register_child_key",
   "unregister_child_key",
   "account_status",
-  "relay_metrics"
+  "relay_metrics",
+  "leaderboard_submit",
+  "leaderboard_top"
 ];
 var CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -4361,6 +4498,15 @@ async function dispatch(method, params, db, now, deps) {
         }
       };
     }
+    case "leaderboard_submit": {
+      const submitter = pubkeyParam(params, 0, "submitter_pubkey");
+      if (isErr(submitter))
+        return submitter;
+      const r = await submitResults(db, submitter, params[1], now);
+      return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
+    }
+    case "leaderboard_top":
+      return { result: { board: await topLeaderboard(db, now) } };
     default:
       return { error: `unsupported method: ${method}` };
   }
@@ -4459,7 +4605,7 @@ var relay_worker_default = {
       return new Response("Internal Server Error", { status: 500 });
     }
   },
-  /** Daily retention: NIP-40 expirations, then per-kind age limits. Also flushes pending usage. */
+  /** Daily retention: NIP-40 expirations, then per-kind age limits, then the leaderboard. Also flushes pending usage. */
   async scheduled(_event, env) {
     await ensureSchema(env.RELAY_DATABASE);
     try {
@@ -4474,6 +4620,11 @@ var relay_worker_default = {
     }
     const result = await pruneEvents(env.RELAY_DATABASE, resolveConfig(env).retentionSeconds);
     console.log(`retention prune: ${result.expired} expired (NIP-40), ${result.byAge} past retention`);
+    try {
+      await pruneLeaderboard(env.RELAY_DATABASE, Math.floor(Date.now() / 1e3));
+    } catch (error) {
+      console.error("leaderboard prune failed:", error);
+    }
   }
 };
 export {
