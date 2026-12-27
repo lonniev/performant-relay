@@ -196,10 +196,10 @@ function pTags(tags) {
 }
 __name(pTags, "pTags");
 
-// ../pr-regional-dos/node_modules/@noble/hashes/esm/crypto.js
+// node_modules/@noble/hashes/esm/crypto.js
 var crypto2 = typeof globalThis === "object" && "crypto" in globalThis ? globalThis.crypto : void 0;
 
-// ../pr-regional-dos/node_modules/@noble/hashes/esm/utils.js
+// node_modules/@noble/hashes/esm/utils.js
 function isBytes(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
 }
@@ -354,7 +354,7 @@ function randomBytes(bytesLength = 32) {
 }
 __name(randomBytes, "randomBytes");
 
-// ../pr-regional-dos/node_modules/@noble/hashes/esm/_md.js
+// node_modules/@noble/hashes/esm/_md.js
 function setBigUint64(view, byteOffset, value, isLE) {
   if (typeof view.setBigUint64 === "function")
     return view.setBigUint64(byteOffset, value, isLE);
@@ -479,7 +479,7 @@ var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
   1541459225
 ]);
 
-// ../pr-regional-dos/node_modules/@noble/hashes/esm/sha2.js
+// node_modules/@noble/hashes/esm/sha2.js
 var SHA256_K = /* @__PURE__ */ Uint32Array.from([
   1116352408,
   1899447441,
@@ -621,7 +621,7 @@ __name(_SHA256, "SHA256");
 var SHA256 = _SHA256;
 var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
 
-// ../pr-regional-dos/node_modules/@noble/hashes/esm/hmac.js
+// node_modules/@noble/hashes/esm/hmac.js
 var _HMAC = class _HMAC extends Hash {
   constructor(hash, _key) {
     super();
@@ -691,7 +691,7 @@ var HMAC = _HMAC;
 var hmac = /* @__PURE__ */ __name((hash, key, message) => new HMAC(hash, key).update(message).digest(), "hmac");
 hmac.create = (hash, key) => new HMAC(hash, key);
 
-// ../pr-regional-dos/node_modules/@noble/curves/esm/utils.js
+// node_modules/@noble/curves/esm/utils.js
 var _0n = /* @__PURE__ */ BigInt(0);
 var _1n = /* @__PURE__ */ BigInt(1);
 function _abool2(value, title = "") {
@@ -860,7 +860,7 @@ function memoized(fn) {
 }
 __name(memoized, "memoized");
 
-// ../pr-regional-dos/node_modules/@noble/curves/esm/abstract/modular.js
+// node_modules/@noble/curves/esm/abstract/modular.js
 var _0n2 = BigInt(0);
 var _1n2 = BigInt(1);
 var _2n = /* @__PURE__ */ BigInt(2);
@@ -1223,7 +1223,7 @@ function mapHashToField(key, fieldOrder, isLE = false) {
 }
 __name(mapHashToField, "mapHashToField");
 
-// ../pr-regional-dos/node_modules/@noble/curves/esm/abstract/curve.js
+// node_modules/@noble/curves/esm/abstract/curve.js
 var _0n3 = BigInt(0);
 var _1n3 = BigInt(1);
 function negateCt(condition, item) {
@@ -1516,7 +1516,7 @@ function _createCurveFields(type, CURVE, curveOpts = {}, FpFnLE) {
 }
 __name(_createCurveFields, "_createCurveFields");
 
-// ../pr-regional-dos/node_modules/@noble/curves/esm/abstract/weierstrass.js
+// node_modules/@noble/curves/esm/abstract/weierstrass.js
 var divNearest = /* @__PURE__ */ __name((num3, den) => (num3 + (num3 >= 0 ? den : -den) / _2n2) / den, "divNearest");
 function _splitEndoScalar(k, basis, n) {
   const [[a1, b1], [a2, b2]] = basis;
@@ -2576,14 +2576,14 @@ function weierstrass(c) {
 }
 __name(weierstrass, "weierstrass");
 
-// ../pr-regional-dos/node_modules/@noble/curves/esm/_shortw_utils.js
+// node_modules/@noble/curves/esm/_shortw_utils.js
 function createCurve(curveDef, defHash) {
   const create = /* @__PURE__ */ __name((hash) => weierstrass({ ...curveDef, hash }), "create");
   return { ...create(defHash), create };
 }
 __name(createCurve, "createCurve");
 
-// ../pr-regional-dos/node_modules/@noble/curves/esm/secp256k1.js
+// node_modules/@noble/curves/esm/secp256k1.js
 var secp256k1_CURVE = {
   p: BigInt("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"),
   n: BigInt("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"),
