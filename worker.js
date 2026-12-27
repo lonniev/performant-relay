@@ -2864,15 +2864,11 @@ var LEADERBOARD_WINDOW_SECONDS = 30 * 86400;
 var PING_COUNTS = [5, 10, 20];
 var MAX_ROUND_TRIP_MS = 5e3;
 var MAX_RESULTS_PER_SUBMISSION = 6;
-var SUBMISSIONS_PER_WINDOW = 12;
-var SUBMISSION_WINDOW_SECONDS = 3600;
 var MAX_URL_LENGTH = 200;
 var LEADERBOARD_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS race_leaderboard (
     relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
-    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS race_submitters (
-    pubkey TEXT PRIMARY KEY, window_start INTEGER NOT NULL, submissions INTEGER NOT NULL)`
+    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`
 ];
 function normalizeRelayUrl(value) {
   if (typeof value !== "string" || value.length > MAX_URL_LENGTH)
@@ -2955,16 +2951,8 @@ async function submitResults(db, submitter, results, now) {
   const checked = checkSubmission(results);
   if ("error" in checked)
     return { ok: false, error: checked.error };
-  const seen = await db.prepare("SELECT window_start, submissions FROM race_submitters WHERE pubkey = ?").bind(submitter).first();
-  const inWindow = seen !== null && seen.window_start > now - SUBMISSION_WINDOW_SECONDS;
-  if (inWindow && seen.submissions >= SUBMISSIONS_PER_WINDOW) {
-    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} race submissions per hour per npub` };
-  }
   const cutoff = now - LEADERBOARD_WINDOW_SECONDS;
   await db.batch([
-    inWindow ? db.prepare("UPDATE race_submitters SET submissions = submissions + 1 WHERE pubkey = ?").bind(submitter) : db.prepare(
-      "INSERT INTO race_submitters (pubkey, window_start, submissions) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO UPDATE SET window_start = excluded.window_start, submissions = 1"
-    ).bind(submitter, now),
     // One row per relay: a new result replaces the relay's row only when it is faster, or the old one aged out.
     ...checked.map((c) => db.prepare(
       `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at) VALUES (?, ?, ?, ?, ?)
@@ -2982,10 +2970,7 @@ async function submitResults(db, submitter, results, now) {
 }
 __name(submitResults, "submitResults");
 async function pruneLeaderboard(db, now) {
-  await db.batch([
-    ...pruneStatements(db, now),
-    db.prepare("DELETE FROM race_submitters WHERE window_start <= ?").bind(now - SUBMISSION_WINDOW_SECONDS)
-  ]);
+  await db.batch(pruneStatements(db, now));
 }
 __name(pruneLeaderboard, "pruneLeaderboard");
 

@@ -112,7 +112,7 @@ signed by `OPERATOR_PUBKEY`. No new shared secret is needed.
 | `unregister_child_key` | `[child_pubkey]` |
 | `account_status` | `[pubkey]` (patron or child key), including pending unflushed usage summed across regions |
 | `relay_metrics` | p50/p95 accept latency, uptime, active sockets, event counters, account totals, merged across regions, plus a per-region `regions` breakdown (an unreachable region shows its error) |
-| `leaderboard_submit` | `[submitter_pubkey, results]`: one race the MCP ran for the npub that asked for it, PerformantRelay plus up to 5 competitors. Each result is `{relay_url, attempted: 5/10/20, deliver_ms: [...]}` with every attempted ping delivered; p50 is recomputed here; 12 races an hour per npub |
+| `leaderboard_submit` | `[submitter_pubkey, results]`: one race the MCP ran for the npub that asked for it, PerformantRelay plus up to 5 competitors. Each result is `{relay_url, attempted: 5/10/20, deliver_ms: [...]}` with every attempted ping delivered; p50 is recomputed here; not rate-limited |
 | `leaderboard_top` | The best p50 per relay, top 5, last 30 days |
 
 ## Reads
