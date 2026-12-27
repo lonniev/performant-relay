@@ -44,36 +44,6 @@ export const REGION_ROUTES: ReadonlyArray<{ continent: string; minLon?: number; 
 /** Region for requests whose continent matches no rule (or is missing). */
 export const DEFAULT_RELAY_REGION: RelayRegion = 'enam';
 
-//
-// Probe and pin for the eastern object (see placement.ts).
-//
-/** The eastern object from PR #5, live until a candidate that reports EWR is adopted. */
-export const LEGACY_EASTERN_NAME = RELAY_REGIONS.enam.name;
-/** Versioned eastern candidates are named `relay-enam-<n>`, n starting at 1 and never reused. */
-export const EASTERN_CANDIDATE_PREFIX = 'relay-enam-';
-/** Colo the eastern object must run in: Newark, nearest DO-hosting colo to New England and NYC. */
-export const EASTERN_TARGET_COLO = 'EWR';
-/** New candidates probed per placement_probe run. */
-export const PLACEMENT_MAX_ATTEMPTS = 6;
-/**
- * Edges whose clients go to the eastern object, by the colo that received the request
- * (`request.cf.colo`): New England, New York, the Mid-Atlantic, the Southeast and eastern Canada.
- * Any other colo falls back to REGION_ROUTES.
- */
-export const EASTERN_EDGE_COLOS: ReadonlySet<string> = new Set([
-  'EWR', 'LGA', 'JFK', 'BOS', 'BDL', 'PVD', 'MHT', 'BTV', 'PWM', 'ALB', 'BUF', 'SYR', 'ROC', // Northeast
-  'PHL', 'ABE', 'PIT', 'IAD', 'DCA', 'BWI', 'RIC', 'ORF',                                     // Mid-Atlantic
-  'CLT', 'RDU', 'GSO', 'CHS', 'ATL', 'SAV', 'JAX', 'MCO', 'TPA', 'MIA', 'FLL',               // Southeast
-  'YUL', 'YOW', 'YYZ', 'YQB', 'YHZ',                                                          // Eastern Canada
-]);
-
-export const PLACEMENT_SCHEMA: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS relay_placement (
-    name TEXT PRIMARY KEY, version INTEGER NOT NULL, state TEXT NOT NULL, colo TEXT,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_placement_live ON relay_placement(state) WHERE state = 'live'`,
-];
-
 /** Header the Worker sets on every request it sends a RelayDO, naming that object's region. */
 export const RELAY_REGION_HEADER = 'X-Relay-Region';
 /** Accepted events per peer-forward request. */

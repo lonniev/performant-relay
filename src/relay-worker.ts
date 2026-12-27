@@ -4,7 +4,6 @@
 import { CONSOLE_URL, RELAY_HOST, RELAY_VERSION, resolveConfig } from './config';
 import { RelayDO, INTERNAL_FLUSH_PATH, INTERNAL_METRICS_PATH, INTERNAL_PRUNE_PATH } from './durable-object';
 import { pruneLeaderboard } from './leaderboard';
-import { checkPlacement, runProbe, type DriftReport } from './placement';
 import { handleManagement, isManagementRequest, managementPreflight } from './management';
 import { aggregateRegions, type RegionSnapshot } from './metrics';
 import { eachRegion, regionFetch, regionFor } from './regions';
@@ -25,14 +24,7 @@ function eachRegionCall<T>(env: Env, path: string): Promise<Map<string, PromiseS
 }
 
 async function relayMetrics(env: Env) {
-  const regions = aggregateRegions(await eachRegionCall<RegionSnapshot>(env, INTERNAL_METRICS_PATH));
-  let placement: DriftReport | { error: string };
-  try {
-    placement = await checkPlacement(env);
-  } catch (error: any) {
-    placement = { error: String(error?.message ?? error) };
-  }
-  return { ...regions, placement };
+  return aggregateRegions(await eachRegionCall<RegionSnapshot>(env, INTERNAL_METRICS_PATH));
 }
 
 function logFailures(what: string, results: Map<string, PromiseSettledResult<unknown>>): void {
@@ -101,11 +93,7 @@ export default {
 
       if (request.method === 'OPTIONS' && request.headers.has('Access-Control-Request-Method')) return managementPreflight();
       if (request.method === 'POST' && isManagementRequest(request)) {
-        return await handleManagement(request, env, {
-          relayMetrics: () => relayMetrics(env),
-          placementProbe: () => runProbe(env),
-          placementStatus: () => checkPlacement(env),
-        });
+        return await handleManagement(request, env, { relayMetrics: () => relayMetrics(env) });
       }
       if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
         return await regionFetch(env, regionFor(request.cf as IncomingRequestCfProperties | undefined), request);
@@ -132,12 +120,6 @@ export default {
       await pruneLeaderboard(env.RELAY_DATABASE, Math.floor(Date.now() / 1000));
     } catch (error) {
       console.error('leaderboard prune failed:', error);
-    }
-    try {
-      const placement = await checkPlacement(env);
-      console.log(`eastern placement: ${placement.live} in ${placement.colo ?? 'unknown'}, pinned=${placement.pinned}, drift=${placement.drift}`);
-    } catch (error) {
-      console.error('eastern placement check failed:', error);
     }
   },
 };

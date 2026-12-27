@@ -28,9 +28,8 @@ Nosflare, MIT). Unlike that relay, this Worker has no apex `tollbooth-dpyc.org` 
 
 A WebSocket is terminated by a Durable Object, so latency is set by the trip from the client's
 Cloudflare edge to that object. One global object put far-away clients a long round trip from it.
-The Worker now picks a region from `request.cf`: first the colo that received the request, when it
-is a Northeast, East Coast or eastern-Canada edge (`EASTERN_EDGE_COLOS`), which goes east; otherwise
-the continent, then longitude, using the one routing table `REGION_ROUTES` in `src/config.ts`:
+The Worker now picks a region from `request.cf` (continent, then longitude) using the one routing
+table `REGION_ROUTES` in `src/config.ts`:
 
 | Clients | Region | Object |
 | --- | --- | --- |
@@ -42,33 +41,6 @@ the continent, then longitude, using the one routing table `REGION_ROUTES` in `s
 
 Cloudflare offers only region hints, not cities, and a hint applies only when an object is first
 created; that is why every regional object has a new name.
-
-### Eastern object pinned to Newark (probe and pin)
-
-`relay-enam` was placed in Chicago (ORD) despite its `enam` hint. Northeast users want it in Newark
-(EWR), the nearest colo that hosts Durable Objects. Since placement cannot be chosen, the eastern
-object is picked by verification (`src/placement.ts`):
-
-1. `placement_probe` (operator NIP-86 method) creates the next candidate `relay-enam-<n>` with the
-   `enam` hint. The candidate fetches `https://www.cloudflare.com/cdn-cgi/trace`, parses `colo=`,
-   and stores it in its own storage.
-2. If the colo is `EWR`, the candidate is adopted: the current eastern object flushes its usage,
-   D1 archive and peer outbox, the candidate re-imports D1, and the D1 registry `relay_placement`
-   records the candidate as `live`. Every eastern lookup (client upgrades, peer forwards, cron,
-   metrics) reads that name.
-3. Otherwise the candidate is rejected and retired (sockets closed, alarm stopped, storage
-   deleted), and the next version is tried, up to 6 per run. Version numbers are never reused.
-   If no candidate reports EWR, the current eastern object stays live and the run reports
-   `exhausted`; running the probe again continues with fresh versions.
-4. The replaced object becomes `draining`: it refuses new sockets and messages, keeps flushing its
-   outboxes, and once nothing is pending closes its sockets with 1012 so clients reconnect to the
-   adopted object. Only then is it `retired`; its storage is kept. The live eastern object
-   re-imports D1 after that, so events archived late are not missed.
-5. `placement_status`, `relay_metrics` (field `placement`) and the daily cron re-probe the live
-   eastern object and set `placement.drift` when an adopted object no longer reports EWR. After
-   drift, `placement_probe` runs again and adopts a fresh EWR candidate.
-
-Until a candidate is adopted, `relay-enam` serves the east exactly as before.
 
 **Fan-out.** After the local broadcast, the accepting object forwards the event to the three peers
 (`POST /internal/peer-events` on each peer's stub, stamped with the `X-Relay-Region` header). That

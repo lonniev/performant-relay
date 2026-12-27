@@ -39,33 +39,3 @@ Deploy, with Lonnie's OK:
 5. Rollback: `npx wrangler rollback` to the previous version. New connections then go to
    `relay-enam-v2` again, but hibernated sockets on the regional objects can stay attached under the
    old code, cut off from it, until their clients reconnect. Prefer fixing forward.
-
-## Pin the eastern object to Newark (EWR)
-
-Deploying this code changes nothing about placement by itself: `relay-enam` stays the live eastern
-object until `placement_probe` adopts a candidate that reports EWR. Apply
-`migrations/0003_relay_placement.sql` or let the runtime schema create `relay_placement`.
-
-With Lonnie's OK:
-
-1. Merge the PR after CI is green, then from a clean checkout of `main`:
-   `npm ci && npm run check:bundle && npx wrangler deploy --message "performant-relay pin eastern to EWR (main <sha>)"`.
-2. Check the starting point with the operator-signed NIP-86 call `placement_status` (same signing as
-   `relay_metrics`). Expect `live: "relay-enam"`, `pinned: false`, and the colo `relay-enam` runs in.
-3. Call `placement_probe`. Read `attempts`: each candidate and the colo it reported.
-   - `adopted`: a candidate reported EWR and is now live. Go to step 4.
-   - `exhausted`: 6 candidates missed EWR. Call `placement_probe` again for 6 fresh versions, or stop
-     and report the colos seen.
-4. Call `placement_status` and `relay_metrics`. Expect `placement.live` = the adopted name,
-   `pinned: true`, `colo: "EWR"`, `drift: false`. If `relay-enam` shows `draining`, it still has
-   queued work; it finishes on its alarm, and the next status check or daily cron retires it.
-5. Cross-check the placement in Cloudflare analytics (Durable Objects, object name = adopted name).
-6. Connect from a Northeast edge (for example Vermont or Boston, VPN off) and run the Speedometer
-   against futarchyhub.
-
-Rollback: `npx wrangler rollback` to the previous version. The previous code always addresses
-`relay-enam` for the east and ignores the registry, so traffic returns there. Events archived by the
-adopted object are in D1, and `relay-enam` re-imports D1 only on a cold start; if it is still warm it
-may miss events accepted by the adopted object until it restarts. Stored events accepted by the
-adopted object and not yet forwarded to peers stay in its outbox until the new code runs again.
-Prefer fixing forward.

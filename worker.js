@@ -26,59 +26,6 @@ var REGION_ROUTES = [
   { continent: "OC", region: "apac" }
 ];
 var DEFAULT_RELAY_REGION = "enam";
-var LEGACY_EASTERN_NAME = RELAY_REGIONS.enam.name;
-var EASTERN_CANDIDATE_PREFIX = "relay-enam-";
-var EASTERN_TARGET_COLO = "EWR";
-var PLACEMENT_MAX_ATTEMPTS = 6;
-var EASTERN_EDGE_COLOS = /* @__PURE__ */ new Set([
-  "EWR",
-  "LGA",
-  "JFK",
-  "BOS",
-  "BDL",
-  "PVD",
-  "MHT",
-  "BTV",
-  "PWM",
-  "ALB",
-  "BUF",
-  "SYR",
-  "ROC",
-  // Northeast
-  "PHL",
-  "ABE",
-  "PIT",
-  "IAD",
-  "DCA",
-  "BWI",
-  "RIC",
-  "ORF",
-  // Mid-Atlantic
-  "CLT",
-  "RDU",
-  "GSO",
-  "CHS",
-  "ATL",
-  "SAV",
-  "JAX",
-  "MCO",
-  "TPA",
-  "MIA",
-  "FLL",
-  // Southeast
-  "YUL",
-  "YOW",
-  "YYZ",
-  "YQB",
-  "YHZ"
-  // Eastern Canada
-]);
-var PLACEMENT_SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS relay_placement (
-    name TEXT PRIMARY KEY, version INTEGER NOT NULL, state TEXT NOT NULL, colo TEXT,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_placement_live ON relay_placement(state) WHERE state = 'live'`
-];
 var RELAY_REGION_HEADER = "X-Relay-Region";
 var PEER_BATCH_LIMIT = 100;
 var EPHEMERAL_FORWARD_TTL_MS = 3e4;
@@ -3059,8 +3006,7 @@ var SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_registered_keys_patron ON registered_keys(patron_pubkey)`,
   `CREATE TABLE IF NOT EXISTS credit_grants (
     grant_id TEXT PRIMARY KEY, patron_pubkey TEXT NOT NULL, amount_sats INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
-  ...LEADERBOARD_SCHEMA,
-  ...PLACEMENT_SCHEMA
+  ...LEADERBOARD_SCHEMA
 ];
 var schemaReady = /* @__PURE__ */ new WeakMap();
 function ensureSchema(db) {
@@ -3172,9 +3118,9 @@ async function applyDeletion(event, env) {
   let deleted = 0;
   if (ids.length > 0) {
     const ph = ids.map(() => "?").join(",");
-    const rows2 = await session.prepare(`SELECT id, pubkey, kind, tags FROM events WHERE id IN (${ph})`).bind(...ids).all();
+    const rows = await session.prepare(`SELECT id, pubkey, kind, tags FROM events WHERE id IN (${ph})`).bind(...ids).all();
     const allowed = [];
-    for (const row of rows2.results) {
+    for (const row of rows.results) {
       if (!canDelete(row, event.pubkey)) {
         return { success: false, message: `blocked: cannot delete event ${row.id}: not the author or recipient` };
       }
@@ -3231,9 +3177,9 @@ function buildQuery(filter, nowSeconds, tagTable = "tags") {
   };
 }
 __name(buildQuery, "buildQuery");
-function mergeQueryRows(rows2) {
+function mergeQueryRows(rows) {
   const found = /* @__PURE__ */ new Map();
-  for (const list of rows2)
+  for (const list of rows)
     for (const row of list)
       found.set(row.id, rowToEvent(row));
   return [...found.values()].sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
@@ -3347,11 +3293,6 @@ var _HotEventStore = class _HotEventStore {
     this.init();
     return first(this.sql, "SELECT value FROM hot_meta WHERE key = ?", HYDRATED_KEY)?.value === "1";
   }
-  /** Forget the hydration mark so the next hydration re-imports D1 (INSERT OR IGNORE keeps local rows). */
-  markUnhydrated() {
-    this.init();
-    run(this.sql, "DELETE FROM hot_meta WHERE key = ?", HYDRATED_KEY);
-  }
   markHydrated() {
     this.init();
     run(this.sql, "INSERT OR REPLACE INTO hot_meta (key, value) VALUES (?, ?)", HYDRATED_KEY, "1");
@@ -3411,9 +3352,9 @@ var _HotEventStore = class _HotEventStore {
         let deleted = 0;
         if (ids.length > 0) {
           const ph = ids.map(() => "?").join(",");
-          const rows2 = all(this.sql, `SELECT id, pubkey, kind, tags FROM events WHERE id IN (${ph})`, ...ids);
+          const rows = all(this.sql, `SELECT id, pubkey, kind, tags FROM events WHERE id IN (${ph})`, ...ids);
           const allowed = [];
-          for (const row of rows2) {
+          for (const row of rows) {
             if (!canDelete(row, event.pubkey)) {
               return { success: false, message: `blocked: cannot delete event ${row.id}: not the author or recipient` };
             }
@@ -3486,11 +3427,11 @@ var _HotEventStore = class _HotEventStore {
     return all(this.sql, "SELECT seq, peers, payload FROM peer_outbox WHERE instr(peers, ?) > 0 ORDER BY seq ASC LIMIT ?", `,${peer},`, limit).map((row) => ({ seq: row.seq, peers: String(row.peers).split(",").filter(Boolean), event: JSON.parse(row.payload) }));
   }
   /** Record which peers still need each row; a row no peer needs is deleted. */
-  settlePeerOutbox(rows2) {
-    if (rows2.length === 0)
+  settlePeerOutbox(rows) {
+    if (rows.length === 0)
       return;
     this.storage.transactionSync(() => {
-      for (const row of rows2) {
+      for (const row of rows) {
         if (row.remaining.length === 0)
           run(this.sql, "DELETE FROM peer_outbox WHERE seq = ?", row.seq);
         else
@@ -3565,14 +3506,14 @@ async function resolveKeys(db, pubkeys, nearestReplica = false) {
     return out;
   const ph = pubkeys.map(() => "?").join(",");
   const reader = nearestReplica ? db.withSession("first-unconstrained") : db;
-  const rows2 = await withD1Schema(db, () => reader.prepare(
+  const rows = await withD1Schema(db, () => reader.prepare(
     `SELECT k.key AS key, k.child AS child, ${ACCOUNT_COLS} FROM (
        SELECT pubkey AS key, pubkey AS patron, 0 AS child FROM relay_accounts WHERE pubkey IN (${ph})
        UNION ALL
        SELECT pubkey AS key, patron_pubkey AS patron, 1 AS child FROM registered_keys WHERE pubkey IN (${ph})
      ) k JOIN relay_accounts a ON a.pubkey = k.patron`
   ).bind(...pubkeys, ...pubkeys).all());
-  for (const r of rows2.results) {
+  for (const r of rows.results) {
     if (out.has(r.key) && !out.get(r.key).child)
       continue;
     out.set(r.key, {
@@ -3671,8 +3612,8 @@ async function unregisterChildKey(db, child) {
 }
 __name(unregisterChildKey, "unregisterChildKey");
 async function listChildKeys(db, patron) {
-  const rows2 = await db.prepare("SELECT pubkey FROM registered_keys WHERE patron_pubkey = ? ORDER BY created_at").bind(patron).all();
-  return rows2.results.map((r) => r.pubkey);
+  const rows = await db.prepare("SELECT pubkey FROM registered_keys WHERE patron_pubkey = ? ORDER BY created_at").bind(patron).all();
+  return rows.results.map((r) => r.pubkey);
 }
 __name(listChildKeys, "listChildKeys");
 async function applyUsage(db, usage, msatsPerEvent, nowSeconds) {
@@ -3907,9 +3848,9 @@ var _PeerForwarder = class _PeerForwarder {
     for (; ; ) {
       this.dropExpiredEphemeral();
       const batches = peers.filter((p) => !down.has(p)).map((peer) => {
-        const rows2 = this.hot.peekPeerOutbox(peer, PEER_BATCH_LIMIT);
-        const live = this.ephemeral.filter((e) => e.peers.has(peer)).slice(0, PEER_BATCH_LIMIT - rows2.length);
-        return { peer, rows: rows2, live };
+        const rows = this.hot.peekPeerOutbox(peer, PEER_BATCH_LIMIT);
+        const live = this.ephemeral.filter((e) => e.peers.has(peer)).slice(0, PEER_BATCH_LIMIT - rows.length);
+        return { peer, rows, live };
       }).filter((b) => b.rows.length + b.live.length > 0);
       if (batches.length === 0) {
         this.inflight = null;
@@ -3944,181 +3885,6 @@ var _PeerForwarder = class _PeerForwarder {
 __name(_PeerForwarder, "PeerForwarder");
 var PeerForwarder = _PeerForwarder;
 
-// src/placement.ts
-var INTERNAL_PLACEMENT_PATH = "/internal/placement";
-var INTERNAL_DRAIN_PATH = "/internal/drain";
-var INTERNAL_RETIRE_PATH = "/internal/retire";
-var INTERNAL_REHYDRATE_PATH = "/internal/rehydrate";
-var COLO_TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace";
-function candidateName(version) {
-  return `${EASTERN_CANDIDATE_PREFIX}${version}`;
-}
-__name(candidateName, "candidateName");
-function parseTraceColo(body) {
-  const m = /^colo=([A-Za-z]{3})\s*$/m.exec(body);
-  return m ? m[1].toUpperCase() : null;
-}
-__name(parseTraceColo, "parseTraceColo");
-async function probeColo(fetcher = fetch) {
-  try {
-    const res = await fetcher(COLO_TRACE_URL, { headers: { "Cache-Control": "no-cache" } });
-    if (!res.ok)
-      return null;
-    return parseTraceColo(await res.text());
-  } catch (error) {
-    console.error("colo probe failed:", error);
-    return null;
-  }
-}
-__name(probeColo, "probeColo");
-async function rows(db) {
-  try {
-    return await selectRows(db);
-  } catch (error) {
-    if (!isMissingRelationError(error))
-      throw error;
-    await db.batch(PLACEMENT_SCHEMA.map((sql) => db.prepare(sql)));
-    return [];
-  }
-}
-__name(rows, "rows");
-async function selectRows(db) {
-  return await (async () => {
-    const r = await db.prepare("SELECT name, version, state, colo, created_at, updated_at FROM relay_placement ORDER BY version").all();
-    return r.results ?? [];
-  })();
-}
-__name(selectRows, "selectRows");
-async function liveEasternName(db) {
-  const live = (await rows(db)).find((r) => r.state === "live");
-  return live?.name ?? LEGACY_EASTERN_NAME;
-}
-__name(liveEasternName, "liveEasternName");
-async function setState(db, name, state, now, colo) {
-  await db.prepare("UPDATE relay_placement SET state = ?, colo = COALESCE(?, colo), updated_at = ? WHERE name = ?").bind(state, colo ?? null, now, name).run();
-}
-__name(setState, "setState");
-function stubFor(env, name) {
-  return env.RELAY_DO.get(env.RELAY_DO.idFromName(name), { locationHint: RELAY_REGIONS.enam.locationHint });
-}
-__name(stubFor, "stubFor");
-async function callObject(env, name, path, method = "GET") {
-  const res = await stubFor(env, name).fetch(`https://relay-do${path}`, { method, headers: { "X-Relay-Region": "enam" } });
-  if (!res.ok)
-    throw new Error(`${name} ${path} answered ${res.status}`);
-  return await res.json();
-}
-__name(callObject, "callObject");
-async function finishDrains(env, now = Math.floor(Date.now() / 1e3)) {
-  const db = env.RELAY_DATABASE;
-  const out = {};
-  for (const row of (await rows(db)).filter((r) => r.state === "draining")) {
-    try {
-      const report = await callObject(env, row.name, INTERNAL_DRAIN_PATH, "POST");
-      out[row.name] = report;
-      if (report.drained) {
-        await callObject(env, await liveEasternName(db), INTERNAL_REHYDRATE_PATH, "POST").catch((error) => console.error("placement: rehydrating the live eastern object after a drain failed:", error));
-        await setState(db, row.name, "retired", now);
-        console.log(`placement: drained and retired ${row.name}`);
-      } else {
-        console.log(`placement: ${row.name} still draining`, report);
-      }
-    } catch (error) {
-      out[row.name] = { error: String(error?.message ?? error) };
-      console.error(`placement: drain of ${row.name} failed; will retry:`, error);
-    }
-  }
-  return out;
-}
-__name(finishDrains, "finishDrains");
-async function runProbe(env, now = Math.floor(Date.now() / 1e3)) {
-  const db = env.RELAY_DATABASE;
-  await finishDrains(env, now);
-  const all2 = await rows(db);
-  const live = all2.find((r) => r.state === "live");
-  const liveName = live?.name ?? LEGACY_EASTERN_NAME;
-  if (live && live.colo === EASTERN_TARGET_COLO) {
-    return { adopted: live.name, live: live.name, attempts: [], outcome: "already_pinned" };
-  }
-  const attempts = [];
-  const queue = all2.filter((r) => r.state === "candidate").map((r) => r.version);
-  let next = Math.max(0, ...all2.map((r) => r.version)) + 1;
-  for (let i = 0; i < PLACEMENT_MAX_ATTEMPTS; i++) {
-    const version = queue.length > 0 ? queue.shift() : next++;
-    const name = candidateName(version);
-    await db.prepare(
-      `INSERT INTO relay_placement (name, version, state, colo, created_at, updated_at) VALUES (?, ?, 'candidate', NULL, ?, ?)
-       ON CONFLICT(name) DO NOTHING`
-    ).bind(name, version, now, now).run();
-    let colo = null;
-    try {
-      colo = (await callObject(env, name, INTERNAL_PLACEMENT_PATH)).colo;
-    } catch (error) {
-      console.error(`placement: probe of ${name} failed:`, error);
-    }
-    const adopted = colo === EASTERN_TARGET_COLO;
-    attempts.push({ name, colo, adopted });
-    console.log(`placement: candidate ${name} reports colo ${colo ?? "unknown"}${adopted ? "; adopting" : "; rejected"}`);
-    if (adopted) {
-      await callObject(env, liveName, `${INTERNAL_DRAIN_PATH}?prepare=1`, "POST").catch((error) => console.error(`placement: pre-cutover flush of ${liveName} failed:`, error));
-      try {
-        await callObject(env, name, INTERNAL_REHYDRATE_PATH, "POST");
-      } catch (error) {
-        console.error("placement: candidate reports EWR but could not re-import D1; left as candidate:", name, error);
-        return { adopted: null, live: liveName, attempts, outcome: "exhausted" };
-      }
-      await db.batch([
-        db.prepare(
-          `INSERT INTO relay_placement (name, version, state, colo, created_at, updated_at) VALUES (?, 0, 'draining', NULL, ?, ?)
-           ON CONFLICT(name) DO UPDATE SET state = 'draining', updated_at = excluded.updated_at`
-        ).bind(liveName, now, now),
-        db.prepare(`UPDATE relay_placement SET state = 'live', colo = ?, updated_at = ? WHERE name = ?`).bind(colo, now, name)
-      ]);
-      await finishDrains(env, now);
-      return { adopted: name, live: name, attempts, outcome: "adopted" };
-    }
-    try {
-      await callObject(env, name, INTERNAL_RETIRE_PATH, "POST");
-    } catch (error) {
-      console.error(`placement: retiring rejected candidate ${name} failed:`, error);
-    }
-    await setState(db, name, "rejected", now, colo);
-  }
-  console.error(`placement: no candidate reported ${EASTERN_TARGET_COLO} in ${PLACEMENT_MAX_ATTEMPTS} attempts; ${liveName} stays live`);
-  return { adopted: null, live: liveName, attempts, outcome: "exhausted" };
-}
-__name(runProbe, "runProbe");
-async function checkPlacement(env, now = Math.floor(Date.now() / 1e3)) {
-  const db = env.RELAY_DATABASE;
-  const draining = await finishDrains(env, now);
-  const all2 = await rows(db);
-  const live = all2.find((r) => r.state === "live");
-  const liveName = live?.name ?? LEGACY_EASTERN_NAME;
-  let colo = null;
-  try {
-    colo = (await callObject(env, liveName, INTERNAL_PLACEMENT_PATH)).colo;
-  } catch (error) {
-    console.error(`placement: drift check of ${liveName} failed:`, error);
-  }
-  if (live && colo)
-    await setState(db, liveName, "live", now, colo);
-  const pinned = live !== void 0;
-  const drift = pinned && colo !== null && colo !== EASTERN_TARGET_COLO;
-  if (drift)
-    console.error(`placement: DRIFT ${liveName} reports ${colo}, expected ${EASTERN_TARGET_COLO}`);
-  return {
-    live: liveName,
-    pinned,
-    colo,
-    target: EASTERN_TARGET_COLO,
-    drift,
-    checked_at: now,
-    draining,
-    candidates: all2.filter((r) => r.name !== liveName)
-  };
-}
-__name(checkPlacement, "checkPlacement");
-
 // src/regions.ts
 var ALL_REGIONS = Object.keys(RELAY_REGIONS);
 function isRelayRegion(value) {
@@ -4126,9 +3892,6 @@ function isRelayRegion(value) {
 }
 __name(isRelayRegion, "isRelayRegion");
 function regionFor(cf) {
-  const colo = typeof cf?.colo === "string" ? cf.colo.toUpperCase() : "";
-  if (EASTERN_EDGE_COLOS.has(colo))
-    return "enam";
   const continent = cf?.continent?.toUpperCase() ?? "";
   const lon = cf?.longitude ? Number(cf.longitude) : NaN;
   for (const rule of REGION_ROUTES) {
@@ -4150,21 +3913,15 @@ function peersOf(self) {
   return ALL_REGIONS.filter((r) => r !== self);
 }
 __name(peersOf, "peersOf");
-async function regionObjectName(env, region) {
-  if (region !== "enam")
-    return RELAY_REGIONS[region].name;
-  return await withD1Schema(env.RELAY_DATABASE, () => liveEasternName(env.RELAY_DATABASE));
-}
-__name(regionObjectName, "regionObjectName");
-async function regionStub(env, region) {
-  const name = await regionObjectName(env, region);
-  return env.RELAY_DO.get(env.RELAY_DO.idFromName(name), { locationHint: RELAY_REGIONS[region].locationHint });
+function regionStub(env, region) {
+  const { name, locationHint } = RELAY_REGIONS[region];
+  return env.RELAY_DO.get(env.RELAY_DO.idFromName(name), { locationHint });
 }
 __name(regionStub, "regionStub");
-async function regionFetch(env, region, input, init) {
+function regionFetch(env, region, input, init) {
   const request = new Request(input, init);
   request.headers.set(RELAY_REGION_HEADER, region);
-  return (await regionStub(env, region)).fetch(request);
+  return regionStub(env, region).fetch(request);
 }
 __name(regionFetch, "regionFetch");
 async function eachRegion(fn) {
@@ -4177,10 +3934,6 @@ __name(eachRegion, "eachRegion");
 var STARTED_KEY = "metrics:started_at";
 var COUNTERS_KEY = "metrics:counters";
 var REGION_KEY = "region";
-var COLO_KEY = "placement:colo";
-var DRAINING_KEY = "placement:draining";
-var RETIRED_KEY = "placement:retired";
-var MOVED_CLOSE_REASON = "eastern relay moved to Newark; reconnect";
 var RETIRED_CLOSE_REASON = "relay moved to regional objects; reconnect";
 var EPHEMERAL_DEDUPE_MS = 5 * 6e4;
 var INTERNAL_METRICS_PATH = "/internal/metrics";
@@ -4198,12 +3951,6 @@ var _RelayDO = class _RelayDO {
     this.region = null;
     this.startedAt = null;
     this.countersLoaded = false;
-    /** Colo this object reported for itself, kept in storage. */
-    this.colo = null;
-    /** A replaced eastern object: flushes its outboxes, then closes its sockets. */
-    this.draining = false;
-    /** A rejected candidate: refuses everything and holds no storage. */
-    this.retired = false;
     this.hydrating = null;
     this.archiving = null;
     this.config = resolveConfig(env);
@@ -4225,12 +3972,7 @@ var _RelayDO = class _RelayDO {
       const region = await state.storage.get(REGION_KEY);
       if (isRelayRegion(region))
         this.region = region;
-      this.colo = await state.storage.get(COLO_KEY) ?? null;
-      this.draining = await state.storage.get(DRAINING_KEY) === true;
-      this.retired = await state.storage.get(RETIRED_KEY) === true;
       this.countersLoaded = true;
-      if (this.retired)
-        return;
       await this.hydrateHotStore();
       await this.restoreSessions();
     });
@@ -4240,26 +3982,8 @@ var _RelayDO = class _RelayDO {
   // -----------------------------------------------------------------------
   async fetch(request) {
     await this.ready;
-    const url = new URL(request.url);
-    if (url.pathname === INTERNAL_RETIRE_PATH && request.method === "POST") {
-      if (this.draining || this.state.getWebSockets().length > 0 || this.hot.outboxSize() > 0 || this.peers.pending() > 0 || this.meter.totalPending() > 0) {
-        return new Response("refusing to retire an object that has served traffic", { status: 409 });
-      }
-      return Response.json(await this.retire());
-    }
-    if (this.retired)
-      return new Response("retired candidate", { status: 410 });
     await this.learnRegion(request.headers.get(RELAY_REGION_HEADER));
-    if (url.pathname === INTERNAL_PLACEMENT_PATH)
-      return Response.json({ colo: await this.reportColo() });
-    if (url.pathname === INTERNAL_REHYDRATE_PATH && request.method === "POST") {
-      this.hot.markUnhydrated();
-      await this.hydrateHotStore();
-      return Response.json({ hot_events: this.hot.countEvents() });
-    }
-    if (url.pathname === INTERNAL_DRAIN_PATH && request.method === "POST") {
-      return Response.json(await this.drain(url.searchParams.get("prepare") !== "1"));
-    }
+    const url = new URL(request.url);
     if (url.pathname === INTERNAL_PEER_EVENTS_PATH && request.method === "POST") {
       const body = await request.json();
       const relayed = await this.receivePeerEvents(Array.isArray(body.events) ? body.events : []);
@@ -4280,8 +4004,6 @@ var _RelayDO = class _RelayDO {
     }
     if (request.headers.get("Upgrade") !== "websocket")
       return new Response("Expected Upgrade: websocket", { status: 426 });
-    if (this.draining)
-      return new Response("relay moved; reconnect", { status: 503 });
     const [client, server] = Object.values(new WebSocketPair());
     const session = {
       id: crypto.randomUUID(),
@@ -4306,10 +4028,6 @@ var _RelayDO = class _RelayDO {
   /** Periodic flush of batched usage to D1, hot-store prune, and archive retry. */
   async alarm() {
     await this.ready;
-    if (this.retired) {
-      await this.state.storage.deleteAlarm();
-      return;
-    }
     await this.flushMeter();
     await this.persistCounters();
     const pruned = this.hot.pruneEvents(this.config.retentionSeconds);
@@ -4319,10 +4037,6 @@ var _RelayDO = class _RelayDO {
     await this.flushArchive();
     await this.flushPeers();
     this.closeIfRetired();
-    if (this.draining) {
-      await this.drain(true);
-      return;
-    }
     if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0 || this.peers.pending() > 0) {
       await this.state.storage.setAlarm(Date.now() + this.config.flushIntervalMs);
     }
@@ -4359,69 +4073,6 @@ var _RelayDO = class _RelayDO {
       hot_events: this.hot.countEvents(),
       peer_pending: this.peers.pending()
     };
-  }
-  // -----------------------------------------------------------------------
-  // Placement: colo probe, drain of a replaced eastern object, retirement of a rejected candidate
-  // -----------------------------------------------------------------------
-  async reportColo() {
-    const colo = await probeColo();
-    if (colo && colo !== this.colo) {
-      this.colo = colo;
-      await this.state.storage.put(COLO_KEY, colo);
-    }
-    return colo ?? this.colo;
-  }
-  pendingWork() {
-    return {
-      pending_usage: this.meter.totalPending(),
-      archive_pending: this.hot.outboxSize(),
-      peer_pending: this.peers.pending()
-    };
-  }
-  /**
-   * Flush usage, the D1 archive and the peer outbox. With `close`, this object is being replaced:
-   * it stops accepting sockets and messages, and once nothing is pending it closes its sockets
-   * (1012) so clients reconnect through the Worker to the live eastern object. Work still pending
-   * keeps the alarm running, so nothing queued is dropped.
-   */
-  async drain(close) {
-    if (close && !this.draining) {
-      this.draining = true;
-      await this.state.storage.put(DRAINING_KEY, true);
-    }
-    await this.flushMeter();
-    await this.flushArchive();
-    await this.flushPeers();
-    const pending = this.pendingWork();
-    const flushed = pending.pending_usage + pending.archive_pending + pending.peer_pending === 0;
-    if (this.draining && flushed)
-      this.closeSockets(MOVED_CLOSE_REASON);
-    const active = this.state.getWebSockets().length;
-    if (this.draining && !(flushed && active === 0))
-      await this.ensureAlarm();
-    if (this.draining && flushed && active === 0)
-      await this.state.storage.deleteAlarm();
-    return { drained: this.draining && flushed && active === 0, ...pending, active_sockets: active };
-  }
-  /** A rejected candidate: close sockets, stop the alarm, and delete all storage. */
-  async retire() {
-    this.closeSockets(MOVED_CLOSE_REASON);
-    await this.state.storage.deleteAlarm();
-    await this.state.storage.deleteAll();
-    this.retired = true;
-    this.draining = false;
-    this.colo = null;
-    await this.state.storage.put(RETIRED_KEY, true);
-    return { retired: true };
-  }
-  closeSockets(reason) {
-    for (const ws of this.state.getWebSockets()) {
-      try {
-        ws.close(1012, reason);
-      } catch (error) {
-        console.error("socket close failed:", error);
-      }
-    }
   }
   // -----------------------------------------------------------------------
   // Regions and peer fan-out
@@ -4568,14 +4219,6 @@ var _RelayDO = class _RelayDO {
   // -----------------------------------------------------------------------
   async webSocketMessage(ws, message) {
     await this.ready;
-    if (this.draining || this.retired) {
-      try {
-        ws.close(1012, MOVED_CLOSE_REASON);
-      } catch (error) {
-        console.error("draining socket close failed:", error);
-      }
-      return;
-    }
     const attachment = ws.deserializeAttachment();
     if (!attachment) {
       ws.close(1011, "session not found");
@@ -5025,9 +4668,7 @@ var MANAGEMENT_METHODS = [
   "account_status",
   "relay_metrics",
   "leaderboard_submit",
-  "leaderboard_top",
-  "placement_probe",
-  "placement_status"
+  "leaderboard_top"
 ];
 var CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -5196,14 +4837,6 @@ async function dispatch(method, params, db, now, deps) {
       const r = await submitResults(db, submitter, params[1], now);
       return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
     }
-    case "placement_probe":
-      if (!deps.placementProbe)
-        return { error: "placement probe unavailable", status: 503 };
-      return { result: await deps.placementProbe() };
-    case "placement_status":
-      if (!deps.placementStatus)
-        return { error: "placement status unavailable", status: 503 };
-      return { result: await deps.placementStatus() };
     case "leaderboard_top":
       return { result: { board: await topLeaderboard(db, now) } };
     default:
@@ -5224,14 +4857,7 @@ function eachRegionCall(env, path) {
 }
 __name(eachRegionCall, "eachRegionCall");
 async function relayMetrics(env) {
-  const regions = aggregateRegions(await eachRegionCall(env, INTERNAL_METRICS_PATH));
-  let placement;
-  try {
-    placement = await checkPlacement(env);
-  } catch (error) {
-    placement = { error: String(error?.message ?? error) };
-  }
-  return { ...regions, placement };
+  return aggregateRegions(await eachRegionCall(env, INTERNAL_METRICS_PATH));
 }
 __name(relayMetrics, "relayMetrics");
 function logFailures(what, results) {
@@ -5305,11 +4931,7 @@ var relay_worker_default = {
       if (request.method === "OPTIONS" && request.headers.has("Access-Control-Request-Method"))
         return managementPreflight();
       if (request.method === "POST" && isManagementRequest(request)) {
-        return await handleManagement(request, env, {
-          relayMetrics: () => relayMetrics(env),
-          placementProbe: () => runProbe(env),
-          placementStatus: () => checkPlacement(env)
-        });
+        return await handleManagement(request, env, { relayMetrics: () => relayMetrics(env) });
       }
       if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
         return await regionFetch(env, regionFor(request.cf), request);
@@ -5336,12 +4958,6 @@ var relay_worker_default = {
       await pruneLeaderboard(env.RELAY_DATABASE, Math.floor(Date.now() / 1e3));
     } catch (error) {
       console.error("leaderboard prune failed:", error);
-    }
-    try {
-      const placement = await checkPlacement(env);
-      console.log(`eastern placement: ${placement.live} in ${placement.colo ?? "unknown"}, pinned=${placement.pinned}, drift=${placement.drift}`);
-    } catch (error) {
-      console.error("eastern placement check failed:", error);
     }
   }
 };
