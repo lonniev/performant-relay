@@ -51,7 +51,8 @@ export class AdmissionControl {
       else missing.push(pk);
     }
     if (missing.length > 0) {
-      const found = await resolveKeys(this.db, missing);
+      // A cache refill may read the nearest replica; a forced re-read (before refusing) reads the primary.
+      const found = await resolveKeys(this.db, missing, !fresh);
       for (const pk of missing) {
         const value = found.get(pk) ?? null;
         this.cache.set(pk, { value, at: t });

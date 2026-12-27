@@ -1,15 +1,55 @@
-// PerformantRelay configuration. The protocol-kind allowlist, retention, pricing and
-// rate limits each live here once; runtime overrides come from wrangler.toml [vars].
+// PerformantRelay configuration. Regional routing, the protocol-kind allowlist, retention,
+// pricing and rate limits each live here once; runtime overrides come from wrangler.toml [vars].
 import type { Env } from './types';
 
 export const RELAY_VERSION = '0.1.0';
 export const RELAY_HOST = 'performant.tollbooth-dpyc.org';
 export const CONSOLE_URL = 'https://performantrelay.tollbooth-dpyc.com';
-/** Fresh singleton name so the DO is created next to the ENAM D1 database. */
-export const RELAY_DO_NAME = 'relay-enam-v2';
-export const RELAY_DO_LOCATION_HINT = 'enam' as const;
 /** Cloudflare hibernation attachment cap; subscriptions spill to DO storage above this. */
 export const WS_ATTACHMENT_LIMIT_BYTES = 16_384;
+
+// ---------------------------------------------------------------------------
+// Regional relay objects
+// ---------------------------------------------------------------------------
+
+export type RelayRegion = 'enam' | 'wnam' | 'weur' | 'apac';
+
+/**
+ * One hibernatable RelayDO per region. Each name is new, so Cloudflare places the object fresh
+ * near its locationHint when it is first created; a hint has no effect on an existing object.
+ * The retired single object `relay-enam-v2` is no longer addressed (see DEPLOY.md).
+ */
+export const RELAY_REGIONS: Readonly<Record<RelayRegion, { name: string; locationHint: DurableObjectLocationHint }>> = {
+  enam: { name: 'relay-enam', locationHint: 'enam' },
+  wnam: { name: 'relay-wnam', locationHint: 'wnam' },
+  weur: { name: 'relay-weur', locationHint: 'weur' },
+  apac: { name: 'relay-apac', locationHint: 'apac' },
+};
+
+/**
+ * WebSocket routing by the edge's request.cf: the first rule whose continent matches, and whose
+ * longitude bounds (degrees, min inclusive, max exclusive) hold when given, picks the region.
+ * A rule with bounds is skipped when the edge reports no longitude.
+ */
+export const REGION_ROUTES: ReadonlyArray<{ continent: string; minLon?: number; maxLon?: number; region: RelayRegion }> = [
+  { continent: 'NA', maxLon: -100, region: 'wnam' }, // Rockies and west
+  { continent: 'NA', region: 'enam' },               // Central, East (NYC/Ashburn), Caribbean
+  { continent: 'SA', region: 'enam' },
+  { continent: 'EU', region: 'weur' },
+  { continent: 'AF', region: 'weur' },
+  { continent: 'AS', maxLon: 60, region: 'weur' },   // Middle East, Caucasus
+  { continent: 'AS', region: 'apac' },
+  { continent: 'OC', region: 'apac' },
+];
+/** Region for requests whose continent matches no rule (or is missing). */
+export const DEFAULT_RELAY_REGION: RelayRegion = 'enam';
+
+/** Header the Worker sets on every request it sends a RelayDO, naming that object's region. */
+export const RELAY_REGION_HEADER = 'X-Relay-Region';
+/** Accepted events per peer-forward request. */
+export const PEER_BATCH_LIMIT = 100;
+/** Ephemeral events are retried to a peer only this long; they are never written to storage. */
+export const EPHEMERAL_FORWARD_TTL_MS = 30_000;
 
 // ---------------------------------------------------------------------------
 // Protocol kinds

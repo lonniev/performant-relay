@@ -23,13 +23,16 @@ const ACCOUNT_COLS = 'a.pubkey, a.balance_msats, a.cap_sats, a.expires_at, a.rev
 
 /**
  * Resolve pubkeys to patron accounts: a patron's own key, or a registered child key.
- * Keys with no account are absent from the result.
+ * Keys with no account are absent from the result. `nearestReplica` reads through a D1 session
+ * that the read replica closest to the calling region may serve, so a far region's admission skips
+ * the trip to the primary; callers that must see the latest write read the primary.
  */
-export async function resolveKeys(db: D1Database, pubkeys: string[]): Promise<Map<string, ResolvedKey>> {
+export async function resolveKeys(db: D1Database, pubkeys: string[], nearestReplica = false): Promise<Map<string, ResolvedKey>> {
   const out = new Map<string, ResolvedKey>();
   if (pubkeys.length === 0) return out;
   const ph = pubkeys.map(() => '?').join(',');
-  const rows = await withD1Schema(db, () => db.prepare(
+  const reader = nearestReplica ? db.withSession('first-unconstrained') : db;
+  const rows = await withD1Schema(db, () => reader.prepare(
     `SELECT k.key AS key, k.child AS child, ${ACCOUNT_COLS} FROM (
        SELECT pubkey AS key, pubkey AS patron, 0 AS child FROM relay_accounts WHERE pubkey IN (${ph})
        UNION ALL

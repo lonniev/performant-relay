@@ -11,7 +11,8 @@ routes = [
 ]
 workers_dev = false
 
-# One hibernatable Durable Object (WebSocket Hibernation API) for all connections.
+# One hibernatable RelayDO (WebSocket Hibernation API) per region; see RELAY_REGIONS in src/config.ts.
+# The regional objects are new instances of the same class, so no new migration tag is needed.
 [[durable_objects.bindings]]
 name = "RELAY_DO"
 class_name = "RelayDO"

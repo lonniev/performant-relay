@@ -1,10 +1,12 @@
-// RelayDO: the single hibernatable Durable Object that terminates every WebSocket.
+// RelayDO: one hibernatable Durable Object per region terminates that region's WebSockets.
 // Idle hibernated sockets cost no duration; subscriptions survive hibernation in the
-// WebSocket attachment when they fit, otherwise in DO storage.
+// WebSocket attachment when they fit, otherwise in DO storage. The region that accepts an
+// event admits, bills, stores and archives it, then forwards it to the peer regions, which
+// only store it in their hot store (stored kinds) and deliver it to their own subscribers.
 import {
   AUTH_TIMEOUT_MS, DELETION_KIND, EVENT_RATE_LIMIT, GIFT_WRAP_KIND, MAX_QUERY_LIMIT, MSG_KIND_NOT_ALLOWED,
-  REQ_RATE_LIMIT, WS_ATTACHMENT_LIMIT_BYTES, expirationOf, isEphemeralKind, isProtocolKind, perMs,
-  resolveConfig, type RelayConfig,
+  RELAY_REGION_HEADER, REQ_RATE_LIMIT, WS_ATTACHMENT_LIMIT_BYTES, expirationOf, isEphemeralKind, isProtocolKind,
+  perMs, resolveConfig, type RelayConfig, type RelayRegion,
 } from './config';
 import { verifyEventSignature } from './crypto';
 import { RateLimiter, type Env, type NostrEvent, type NostrFilter, type WebSocketSession } from './types';
@@ -12,7 +14,9 @@ import { applyDeletion, pruneEvents, saveEvent, withD1Schema } from './store';
 import { HotEventStore } from './hot-store';
 import { AdmissionControl } from './admission';
 import { CreditMeter } from './metering';
-import { RelayMetrics } from './metrics';
+import { RelayMetrics, type Counters, type RegionSnapshot } from './metrics';
+import { PeerForwarder } from './peers';
+import { isRelayRegion, peersOf, regionFetch } from './regions';
 
 interface SessionAttachment {
   sessionId: string;
@@ -27,11 +31,15 @@ interface SessionAttachment {
 
 const STARTED_KEY = 'metrics:started_at';
 const COUNTERS_KEY = 'metrics:counters';
+const REGION_KEY = 'region';
+export const RETIRED_CLOSE_REASON = 'relay moved to regional objects; reconnect';
 const EPHEMERAL_DEDUPE_MS = 5 * 60_000;
 
 export const INTERNAL_METRICS_PATH = '/internal/metrics';
 export const INTERNAL_FLUSH_PATH = '/internal/flush';
 export const INTERNAL_PRUNE_PATH = '/internal/prune';
+/** Peer regions POST accepted events here. Reachable only through a DO stub, never from the Worker's public routes. */
+export const INTERNAL_PEER_EVENTS_PATH = '/internal/peer-events';
 
 export class RelayDO implements DurableObject {
   private sessions = new Map<string, WebSocketSession>();
@@ -41,6 +49,9 @@ export class RelayDO implements DurableObject {
   private readonly meter: CreditMeter;
   private readonly metrics = new RelayMetrics();
   private readonly hot: HotEventStore;
+  private readonly peers: PeerForwarder;
+  /** This object's region, learned from the Worker's header and kept in storage; null for the retired singleton. */
+  private region: RelayRegion | null = null;
   private startedAt: number | null = null;
   private countersLoaded = false;
   private hydrating: Promise<void> | null = null;
@@ -53,6 +64,7 @@ export class RelayDO implements DurableObject {
     this.admission = new AdmissionControl(env.RELAY_DATABASE, this.config, p => this.meter.pendingFor(p));
     this.hot = new HotEventStore(state.storage);
     this.hot.init();
+    this.peers = new PeerForwarder(this.hot, (peer, events) => this.sendToPeer(peer, events));
     this.ready = state.blockConcurrencyWhile(async () => {
       await this.meter.load();
       this.startedAt = (await state.storage.get<number>(STARTED_KEY)) ?? null;
@@ -60,8 +72,10 @@ export class RelayDO implements DurableObject {
         this.startedAt = Date.now();
         await state.storage.put(STARTED_KEY, this.startedAt);
       }
-      const counters = await state.storage.get<RelayMetrics['counters']>(COUNTERS_KEY);
-      if (counters) this.metrics.counters = counters;
+      const counters = await state.storage.get<Partial<Counters>>(COUNTERS_KEY);
+      if (counters) this.metrics.restore(counters);
+      const region = await state.storage.get<string>(REGION_KEY);
+      if (isRelayRegion(region)) this.region = region;
       this.countersLoaded = true;
       await this.hydrateHotStore();
       await this.restoreSessions();
@@ -69,16 +83,23 @@ export class RelayDO implements DurableObject {
   }
 
   // -----------------------------------------------------------------------
-  // HTTP entry: WebSocket upgrade, internal metrics/flush/prune from the Worker
+  // HTTP entry: WebSocket upgrade, internal metrics/flush/prune from the Worker, peer events
   // -----------------------------------------------------------------------
 
   async fetch(request: Request): Promise<Response> {
     await this.ready;
+    await this.learnRegion(request.headers.get(RELAY_REGION_HEADER));
     const url = new URL(request.url);
+    if (url.pathname === INTERNAL_PEER_EVENTS_PATH && request.method === 'POST') {
+      const body = await request.json<{ events?: NostrEvent[] }>();
+      const relayed = await this.receivePeerEvents(Array.isArray(body.events) ? body.events : []);
+      return Response.json({ relayed });
+    }
     if (url.pathname === INTERNAL_METRICS_PATH) return Response.json(await this.metricsSnapshot());
     if (url.pathname === INTERNAL_FLUSH_PATH) {
       await this.flushMeter();
       await this.flushArchive();
+      await this.flushPeers();
       return Response.json({ flushed: true, pending: this.meter.snapshot() });
     }
     if (url.pathname === INTERNAL_PRUNE_PATH) {
@@ -119,7 +140,9 @@ export class RelayDO implements DurableObject {
       this.hot.enqueue({ op: 'prune', nowSeconds: Math.floor(Date.now() / 1000) });
     }
     await this.flushArchive();
-    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0) {
+    await this.flushPeers();
+    this.closeIfRetired();
+    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0 || this.peers.pending() > 0) {
       await this.state.storage.setAlarm(Date.now() + this.config.flushIntervalMs);
     }
   }
@@ -143,18 +166,91 @@ export class RelayDO implements DurableObject {
     if (this.countersLoaded) await this.state.storage.put(COUNTERS_KEY, this.metrics.counters);
   }
 
-  private async metricsSnapshot(): Promise<Record<string, unknown>> {
+  private async metricsSnapshot(): Promise<RegionSnapshot> {
     const now = Date.now();
     return {
+      region: this.region,
       started_at: this.startedAt === null ? null : Math.floor(this.startedAt / 1000),
       uptime_seconds: this.startedAt === null ? null : Math.floor((now - this.startedAt) / 1000),
       active_sockets: this.state.getWebSockets().length,
       accept_latency: this.metrics.latency(),
+      accept_latency_samples: this.metrics.latencySamples(),
       events: { ...this.metrics.counters },
       pending_usage: this.meter.snapshot(),
       msats_per_event: this.config.msatsPerEvent,
       hot_events: this.hot.countEvents(),
+      peer_pending: this.peers.pending(),
     };
+  }
+
+  // -----------------------------------------------------------------------
+  // Regions and peer fan-out
+  // -----------------------------------------------------------------------
+
+  private async learnRegion(header: string | null): Promise<void> {
+    if (!isRelayRegion(header) || header === this.region) return;
+    this.region = header;
+    await this.state.storage.put(REGION_KEY, header);
+  }
+
+  /**
+   * An object never stamped with a region is the retired singleton. Hibernated sockets survive a
+   * deploy, so once its usage and archive are flushed it closes them (1012, service restart) and
+   * clients reconnect through the Worker to their regional object.
+   */
+  private closeIfRetired(): void {
+    if (this.region !== null) return;
+    for (const ws of this.state.getWebSockets()) {
+      try { ws.close(1012, RETIRED_CLOSE_REASON); } catch (error) { console.error('retired socket close failed:', error); }
+    }
+  }
+
+  private peerRegions(): RelayRegion[] {
+    return this.region === null ? [] : peersOf(this.region);
+  }
+
+  private flushPeers(): Promise<void> {
+    return this.peers.flush(this.peerRegions());
+  }
+
+  private async sendToPeer(peer: RelayRegion, events: NostrEvent[]): Promise<void> {
+    const res = await regionFetch(this.env, peer, `https://relay-do${INTERNAL_PEER_EVENTS_PATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events }),
+    });
+    if (!res.ok) throw new Error(`peer ${peer} answered ${res.status}`);
+  }
+
+  /** Forward an accepted event to every peer after the local broadcast, without holding up the OK. */
+  private forwardToPeers(event: NostrEvent): void {
+    const peers = this.peerRegions();
+    if (peers.length === 0) return;
+    this.peers.enqueue(event, peers);
+    this.defer(this.peers.flush(peers).then(() => (this.peers.pending() > 0 ? this.ensureAlarm() : undefined)));
+  }
+
+  /**
+   * Events another region already admitted and billed: no admission, billing, archive or
+   * re-forwarding here. Stored kinds go into this hot store (a duplicate is skipped, so a retried
+   * batch is not delivered twice); ephemeral kinds are only broadcast, deduplicated by id.
+   */
+  private async receivePeerEvents(events: NostrEvent[]): Promise<number> {
+    let relayed = 0;
+    for (const event of events) {
+      if (!event || typeof event.id !== 'string' || !Number.isInteger(event.kind)) continue;
+      if (isEphemeralKind(event.kind)) {
+        if (!this.markEphemeralSeen(event.id)) continue;
+      } else {
+        await this.hydrateHotStore();
+        const result = event.kind === DELETION_KIND ? this.hot.applyDeletion(event) : this.hot.saveEvent(event);
+        if (!result.success) continue;
+      }
+      this.metrics.counters.relayed_in++;
+      relayed++;
+      await this.broadcast(event);
+    }
+    return relayed;
   }
 
   // -----------------------------------------------------------------------
@@ -381,9 +477,7 @@ export class RelayDO implements DurableObject {
       const ephemeral = isEphemeralKind(event.kind);
       let message = '';
       if (ephemeral) {
-        this.pruneSeen(Date.now());
-        if (this.seenEphemeral.has(event.id)) return ok(event.id, false, 'duplicate: event already seen');
-        this.seenEphemeral.set(event.id, Date.now());
+        if (!this.markEphemeralSeen(event.id)) return ok(event.id, false, 'duplicate: event already seen');
         message = 'ephemeral: broadcast only';
       } else {
         await this.hydrateHotStore();
@@ -406,6 +500,7 @@ export class RelayDO implements DurableObject {
       this.metrics.counters.accepted++;
       this.metrics.recordLatency(performance.now() - started);
       await this.broadcast(event);
+      this.forwardToPeers(event);
       ok(event.id, true, message);
     } catch (error: any) {
       console.error('handleEvent failed:', error);
@@ -413,9 +508,15 @@ export class RelayDO implements DurableObject {
     }
   }
 
-  private pruneSeen(now: number): void {
-    if (this.seenEphemeral.size < 10_000) return;
-    for (const [id, t] of this.seenEphemeral) if (now - t > EPHEMERAL_DEDUPE_MS) this.seenEphemeral.delete(id);
+  /** Record an ephemeral id; false when it was already seen within the dedupe window. */
+  private markEphemeralSeen(id: string): boolean {
+    const now = Date.now();
+    if (this.seenEphemeral.size >= 10_000) {
+      for (const [seen, t] of this.seenEphemeral) if (now - t > EPHEMERAL_DEDUPE_MS) this.seenEphemeral.delete(seen);
+    }
+    if (this.seenEphemeral.has(id)) return false;
+    this.seenEphemeral.set(id, now);
+    return true;
   }
 
   private async handleReq(session: WebSocketSession, message: any[]): Promise<void> {
