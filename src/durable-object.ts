@@ -16,7 +16,11 @@ import { AdmissionControl } from './admission';
 import { CreditMeter } from './metering';
 import { RelayMetrics, type Counters, type RegionSnapshot } from './metrics';
 import { PeerForwarder } from './peers';
+import type { DrainReport } from './placement';
 import { isRelayRegion, peersOf, regionFetch } from './regions';
+import {
+  INTERNAL_DRAIN_PATH, INTERNAL_PLACEMENT_PATH, INTERNAL_REHYDRATE_PATH, INTERNAL_RETIRE_PATH, probeColo,
+} from './placement';
 
 interface SessionAttachment {
   sessionId: string;
@@ -32,6 +36,10 @@ interface SessionAttachment {
 const STARTED_KEY = 'metrics:started_at';
 const COUNTERS_KEY = 'metrics:counters';
 const REGION_KEY = 'region';
+const COLO_KEY = 'placement:colo';
+const DRAINING_KEY = 'placement:draining';
+const RETIRED_KEY = 'placement:retired';
+export const MOVED_CLOSE_REASON = 'eastern relay moved to Newark; reconnect';
 export const RETIRED_CLOSE_REASON = 'relay moved to regional objects; reconnect';
 const EPHEMERAL_DEDUPE_MS = 5 * 60_000;
 
@@ -54,6 +62,12 @@ export class RelayDO implements DurableObject {
   private region: RelayRegion | null = null;
   private startedAt: number | null = null;
   private countersLoaded = false;
+  /** Colo this object reported for itself, kept in storage. */
+  private colo: string | null = null;
+  /** A replaced eastern object: flushes its outboxes, then closes its sockets. */
+  private draining = false;
+  /** A rejected candidate: refuses everything and holds no storage. */
+  private retired = false;
   private hydrating: Promise<void> | null = null;
   private archiving: Promise<void> | null = null;
   private ready: Promise<void>;
@@ -76,7 +90,11 @@ export class RelayDO implements DurableObject {
       if (counters) this.metrics.restore(counters);
       const region = await state.storage.get<string>(REGION_KEY);
       if (isRelayRegion(region)) this.region = region;
+      this.colo = (await state.storage.get<string>(COLO_KEY)) ?? null;
+      this.draining = (await state.storage.get<boolean>(DRAINING_KEY)) === true;
+      this.retired = (await state.storage.get<boolean>(RETIRED_KEY)) === true;
       this.countersLoaded = true;
+      if (this.retired) return;
       await this.hydrateHotStore();
       await this.restoreSessions();
     });
@@ -88,8 +106,25 @@ export class RelayDO implements DurableObject {
 
   async fetch(request: Request): Promise<Response> {
     await this.ready;
-    await this.learnRegion(request.headers.get(RELAY_REGION_HEADER));
     const url = new URL(request.url);
+    if (url.pathname === INTERNAL_RETIRE_PATH && request.method === 'POST') {
+      // Only a candidate that never served traffic may be wiped.
+      if (this.draining || this.state.getWebSockets().length > 0 || this.hot.outboxSize() > 0 || this.peers.pending() > 0 || this.meter.totalPending() > 0) {
+        return new Response('refusing to retire an object that has served traffic', { status: 409 });
+      }
+      return Response.json(await this.retire());
+    }
+    if (this.retired) return new Response('retired candidate', { status: 410 });
+    await this.learnRegion(request.headers.get(RELAY_REGION_HEADER));
+    if (url.pathname === INTERNAL_PLACEMENT_PATH) return Response.json({ colo: await this.reportColo() });
+    if (url.pathname === INTERNAL_REHYDRATE_PATH && request.method === 'POST') {
+      this.hot.markUnhydrated();
+      await this.hydrateHotStore();
+      return Response.json({ hot_events: this.hot.countEvents() });
+    }
+    if (url.pathname === INTERNAL_DRAIN_PATH && request.method === 'POST') {
+      return Response.json(await this.drain(url.searchParams.get('prepare') !== '1'));
+    }
     if (url.pathname === INTERNAL_PEER_EVENTS_PATH && request.method === 'POST') {
       const body = await request.json<{ events?: NostrEvent[] }>();
       const relayed = await this.receivePeerEvents(Array.isArray(body.events) ? body.events : []);
@@ -108,6 +143,7 @@ export class RelayDO implements DurableObject {
       return Response.json(result);
     }
     if (request.headers.get('Upgrade') !== 'websocket') return new Response('Expected Upgrade: websocket', { status: 426 });
+    if (this.draining) return new Response('relay moved; reconnect', { status: 503 });
 
     const [client, server] = Object.values(new WebSocketPair());
     const session: WebSocketSession = {
@@ -133,6 +169,10 @@ export class RelayDO implements DurableObject {
   /** Periodic flush of batched usage to D1, hot-store prune, and archive retry. */
   async alarm(): Promise<void> {
     await this.ready;
+    if (this.retired) {
+      await this.state.storage.deleteAlarm();
+      return;
+    }
     await this.flushMeter();
     await this.persistCounters();
     const pruned = this.hot.pruneEvents(this.config.retentionSeconds);
@@ -142,6 +182,10 @@ export class RelayDO implements DurableObject {
     await this.flushArchive();
     await this.flushPeers();
     this.closeIfRetired();
+    if (this.draining) {
+      await this.drain(true);
+      return;
+    }
     if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0 || this.peers.pending() > 0) {
       await this.state.storage.setAlarm(Date.now() + this.config.flushIntervalMs);
     }
@@ -181,6 +225,68 @@ export class RelayDO implements DurableObject {
       hot_events: this.hot.countEvents(),
       peer_pending: this.peers.pending(),
     };
+  }
+
+  // -----------------------------------------------------------------------
+  // Placement: colo probe, drain of a replaced eastern object, retirement of a rejected candidate
+  // -----------------------------------------------------------------------
+
+  private async reportColo(): Promise<string | null> {
+    const colo = await probeColo();
+    if (colo && colo !== this.colo) {
+      this.colo = colo;
+      await this.state.storage.put(COLO_KEY, colo);
+    }
+    return colo ?? this.colo;
+  }
+
+  private pendingWork(): { pending_usage: number; archive_pending: number; peer_pending: number } {
+    return {
+      pending_usage: this.meter.totalPending(),
+      archive_pending: this.hot.outboxSize(),
+      peer_pending: this.peers.pending(),
+    };
+  }
+
+  /**
+   * Flush usage, the D1 archive and the peer outbox. With `close`, this object is being replaced:
+   * it stops accepting sockets and messages, and once nothing is pending it closes its sockets
+   * (1012) so clients reconnect through the Worker to the live eastern object. Work still pending
+   * keeps the alarm running, so nothing queued is dropped.
+   */
+  private async drain(close: boolean): Promise<DrainReport> {
+    if (close && !this.draining) {
+      this.draining = true;
+      await this.state.storage.put(DRAINING_KEY, true);
+    }
+    await this.flushMeter();
+    await this.flushArchive();
+    await this.flushPeers();
+    const pending = this.pendingWork();
+    const flushed = pending.pending_usage + pending.archive_pending + pending.peer_pending === 0;
+    if (this.draining && flushed) this.closeSockets(MOVED_CLOSE_REASON);
+    const active = this.state.getWebSockets().length;
+    if (this.draining && !(flushed && active === 0)) await this.ensureAlarm();
+    if (this.draining && flushed && active === 0) await this.state.storage.deleteAlarm();
+    return { drained: this.draining && flushed && active === 0, ...pending, active_sockets: active };
+  }
+
+  /** A rejected candidate: close sockets, stop the alarm, and delete all storage. */
+  private async retire(): Promise<{ retired: true }> {
+    this.closeSockets(MOVED_CLOSE_REASON);
+    await this.state.storage.deleteAlarm();
+    await this.state.storage.deleteAll();
+    this.retired = true;
+    this.draining = false;
+    this.colo = null;
+    await this.state.storage.put(RETIRED_KEY, true);
+    return { retired: true };
+  }
+
+  private closeSockets(reason: string): void {
+    for (const ws of this.state.getWebSockets()) {
+      try { ws.close(1012, reason); } catch (error) { console.error('socket close failed:', error); }
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -328,6 +434,10 @@ export class RelayDO implements DurableObject {
 
   async webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): Promise<void> {
     await this.ready;
+    if (this.draining || this.retired) {
+      try { ws.close(1012, MOVED_CLOSE_REASON); } catch (error) { console.error('draining socket close failed:', error); }
+      return;
+    }
     const attachment = ws.deserializeAttachment() as SessionAttachment | null;
     if (!attachment) {
       ws.close(1011, 'session not found');
