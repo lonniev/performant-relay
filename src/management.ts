@@ -12,11 +12,14 @@
 //   unregister_child_key  [child_pubkey]
 //   account_status        [pubkey]            (patron or child key)
 //   relay_metrics         []
+//   leaderboard_submit    [submitter_pubkey, results]   (Speedometer results; see leaderboard.ts)
+//   leaderboard_top       []
 import { HEX64 } from './crypto';
 import { verifyNip98 } from './nip98';
 import {
   creditAccount, getAccount, listChildKeys, resolveKeys, revokeAccount, registerChildKey, unregisterChildKey,
 } from './accounts';
+import { submitResults, topLeaderboard } from './leaderboard';
 import { ensureSchema } from './store';
 import type { Env } from './types';
 
@@ -25,7 +28,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 
 const MANAGEMENT_METHODS = [
   'supportedmethods', 'credit_account', 'revoke_account', 'register_child_key',
-  'unregister_child_key', 'account_status', 'relay_metrics',
+  'unregister_child_key', 'account_status', 'relay_metrics', 'leaderboard_submit', 'leaderboard_top',
 ] as const;
 
 const CORS = {
@@ -182,6 +185,16 @@ async function dispatch(method: string, params: unknown[], db: D1Database, now: 
         },
       };
     }
+
+    case 'leaderboard_submit': {
+      const submitter = pubkeyParam(params, 0, 'submitter_pubkey');
+      if (isErr(submitter)) return submitter;
+      const r = await submitResults(db, submitter, params[1], now);
+      return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
+    }
+
+    case 'leaderboard_top':
+      return { result: { board: await topLeaderboard(db, now) } };
 
     default:
       return { error: `unsupported method: ${method}` };

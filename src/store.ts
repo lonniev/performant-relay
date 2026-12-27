@@ -1,10 +1,11 @@
 // D1 access: schema bootstrap, event storage/queries/deletion, retention pruning.
 import { expirationOf, isReplaceableKind, GIFT_WRAP_KIND } from './config';
+import { LEADERBOARD_SCHEMA } from './leaderboard';
 import type { Env, NostrEvent, NostrFilter, QueryResult } from './types';
 
 export type D1Like = D1Database;
 
-/** Mirrors migrations/0001_performant_relay.sql; idempotent, run once per isolate. */
+/** Mirrors migrations/ (0001 relay tables, 0002 Speedometer leaderboard); idempotent, run once per isolate. */
 const SCHEMA: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, created_at INTEGER NOT NULL, kind INTEGER NOT NULL,
@@ -25,6 +26,7 @@ const SCHEMA: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_registered_keys_patron ON registered_keys(patron_pubkey)`,
   `CREATE TABLE IF NOT EXISTS credit_grants (
     grant_id TEXT PRIMARY KEY, patron_pubkey TEXT NOT NULL, amount_sats INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
+  ...LEADERBOARD_SCHEMA,
 ];
 
 const schemaReady = new WeakMap<object, Promise<void>>();
