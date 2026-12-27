@@ -5,6 +5,11 @@ import type { Env } from './types';
 export const RELAY_VERSION = '0.1.0';
 export const RELAY_HOST = 'performant.tollbooth-dpyc.org';
 export const CONSOLE_URL = 'https://performantrelay.tollbooth-dpyc.com';
+/** Fresh singleton name so the DO is created next to the ENAM D1 database. */
+export const RELAY_DO_NAME = 'relay-enam-v2';
+export const RELAY_DO_LOCATION_HINT = 'enam' as const;
+/** Cloudflare hibernation attachment cap; subscriptions spill to DO storage above this. */
+export const WS_ATTACHMENT_LIMIT_BYTES = 16_384;
 
 // ---------------------------------------------------------------------------
 // Protocol kinds

@@ -36,6 +36,39 @@ export function makeD1() {
   return d1;
 }
 
+function makeSqlCursor(rows: any[], rowsWritten = 0) {
+  const list = rows.map(r => ({ ...r }));
+  return {
+    toArray: () => list,
+    one: () => {
+      if (list.length !== 1) throw new Error('Expected exactly one row');
+      return list[0];
+    },
+    next: () => ({ done: true as const }),
+    raw: function* () { for (const row of list) yield Object.values(row); },
+    columnNames: list[0] ? Object.keys(list[0]) : [],
+    rowsRead: list.length,
+    rowsWritten,
+    [Symbol.iterator]: function* () { yield* list; },
+  };
+}
+
+/** Minimal SqlStorage stand-in backed by node:sqlite. */
+export function makeSqlStorage() {
+  const db = new DatabaseSync(':memory:');
+  return {
+    exec(query: string, ...bindings: unknown[]) {
+      const sql = query.trim();
+      const stmt = db.prepare(sql);
+      if (/^\s*(select|pragma|with)\b/i.test(sql)) return makeSqlCursor(stmt.all(...(bindings as any[])));
+      const result = stmt.run(...(bindings as any[]));
+      return makeSqlCursor([], Number(result.changes));
+    },
+    get databaseSize() { return 0; },
+    raw: db,
+  };
+}
+
 export function keypair() {
   const sk = schnorr.utils.randomPrivateKey();
   return { sk, pk: hex(schnorr.getPublicKey(sk)) };
@@ -62,20 +95,34 @@ export function fakeSocket() {
 export function fakeState() {
   const store = new Map<string, any>();
   const sockets: any[] = [];
+  const pending: Promise<unknown>[] = [];
+  const puts: string[] = [];
   let alarm: number | null = null;
+  const sql = makeSqlStorage();
   return {
     sockets,
+    puts,
+    pending,
     storage: {
+      sql,
       get: async (k: string) => (store.has(k) ? structuredClone(store.get(k)) : undefined),
-      put: async (k: string, v: any) => { store.set(k, structuredClone(v)); },
+      put: async (k: string, v: any) => { puts.push(k); store.set(k, structuredClone(v)); },
       delete: async (k: string) => store.delete(k),
       setAlarm: async (t: number) => { alarm = t; },
       getAlarm: async () => alarm,
       deleteAlarm: async () => { alarm = null; },
+      transactionSync: <T>(fn: () => T): T => fn(),
     },
     blockConcurrencyWhile: async (fn: any) => fn(),
     acceptWebSocket: (ws: any) => { sockets.push(ws); },
     getWebSockets: () => sockets,
+    waitUntil: (promise: Promise<unknown>) => { pending.push(promise); },
+    flushWaitUntil: async () => {
+      while (pending.length > 0) {
+        const batch = pending.splice(0, pending.length);
+        await Promise.all(batch);
+      }
+    },
   } as any;
 }
 
@@ -84,9 +131,13 @@ export function connect(relay: any, state: any, ip = '203.0.113.7') {
   const ws = fakeSocket();
   state.acceptWebSocket(ws);
   ws.serializeAttachment({ sessionId: crypto.randomUUID(), bookmark: 'first-unconstrained', host: 'performant.tollbooth-dpyc.org', authenticatedPubkeys: [], ip });
-  const send = (msg: any) => relay.webSocketMessage(ws, JSON.stringify(msg));
+  const sendNow = (msg: any) => relay.webSocketMessage(ws, JSON.stringify(msg));
+  const send = async (msg: any) => {
+    await sendNow(msg);
+    if (state.flushWaitUntil) await state.flushWaitUntil();
+  };
   const oks = () => ws.sent.filter((m: any) => m[0] === 'OK').map((m: any) => [m[2], m[3]]);
-  return { ws, send, oks, lastOk: () => oks().at(-1) };
+  return { ws, send, sendNow, oks, lastOk: () => oks().at(-1) };
 }
 
 /** NIP-98 Authorization header for a management call. */
@@ -94,4 +145,32 @@ export async function nip98Header(sk: Uint8Array, url: string, method: string, b
   const payload = createHash('sha256').update(body).digest('hex');
   const ev = signEvent(sk, 27235, [['u', url], ['method', method], ['payload', payload]], '');
   return 'Nostr ' + Buffer.from(JSON.stringify(ev)).toString('base64');
+}
+
+export function fakeCaches() {
+  const store = new Map<string, Response>();
+  const keyOf = (req: RequestInfo | URL) => {
+    const request = req instanceof Request ? req : new Request(req);
+    return `${request.method} ${request.url} ${request.headers.get('Accept') || ''}`;
+  };
+  return {
+    default: {
+      match: async (req: RequestInfo | URL) => {
+        const hit = store.get(keyOf(req));
+        return hit ? hit.clone() : undefined;
+      },
+      put: async (req: RequestInfo | URL, res: Response) => { store.set(keyOf(req), res.clone()); },
+    },
+    store,
+  };
+}
+
+export function fakeCtx() {
+  const pending: Promise<unknown>[] = [];
+  return {
+    pending,
+    waitUntil: (p: Promise<unknown>) => { pending.push(p); },
+    passThroughOnException: () => {},
+    flush: async () => { await Promise.all(pending.splice(0, pending.length)); },
+  };
 }

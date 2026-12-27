@@ -1,6 +1,6 @@
 // Relay accounts: patron balances, registered child keys, and idempotent credit grants.
 // Shared by the Durable Object (admission) and the NIP-86 management API.
-import { ensureSchema } from './store';
+import { ensureSchema, withD1Schema } from './store';
 
 export interface AccountRow {
   pubkey: string;
@@ -28,15 +28,14 @@ const ACCOUNT_COLS = 'a.pubkey, a.balance_msats, a.cap_sats, a.expires_at, a.rev
 export async function resolveKeys(db: D1Database, pubkeys: string[]): Promise<Map<string, ResolvedKey>> {
   const out = new Map<string, ResolvedKey>();
   if (pubkeys.length === 0) return out;
-  await ensureSchema(db);
   const ph = pubkeys.map(() => '?').join(',');
-  const rows = await db.prepare(
+  const rows = await withD1Schema(db, () => db.prepare(
     `SELECT k.key AS key, k.child AS child, ${ACCOUNT_COLS} FROM (
        SELECT pubkey AS key, pubkey AS patron, 0 AS child FROM relay_accounts WHERE pubkey IN (${ph})
        UNION ALL
        SELECT pubkey AS key, patron_pubkey AS patron, 1 AS child FROM registered_keys WHERE pubkey IN (${ph})
      ) k JOIN relay_accounts a ON a.pubkey = k.patron`,
-  ).bind(...pubkeys, ...pubkeys).all<any>();
+  ).bind(...pubkeys, ...pubkeys).all<any>());
   for (const r of rows.results) {
     // A patron key wins over a child registration of the same key.
     if (out.has(r.key) && !out.get(r.key)!.child) continue;

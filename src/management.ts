@@ -178,7 +178,7 @@ async function dispatch(method: string, params: unknown[], db: D1Database, now: 
           accounts: totals?.accounts ?? 0,
           events_billed_flushed: totals?.events_billed ?? 0,
           outstanding_balance_msats: totals?.balance_msats ?? 0,
-          stored_events: stored?.n ?? 0,
+          stored_events: (m as { hot_events?: number }).hot_events ?? stored?.n ?? 0,
         },
       };
     }
