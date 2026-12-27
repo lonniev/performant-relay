@@ -91,6 +91,7 @@ export function fakeSocket() {
     sent,
     send: (m: string) => sent.push(JSON.parse(m)),
     close: () => {},
+    closed: false,
     serializeAttachment: (a: any) => { attachment = structuredClone(a); },
     deserializeAttachment: () => attachment,
   } as any;
@@ -112,6 +113,7 @@ export function fakeState() {
       get: async (k: string) => (store.has(k) ? structuredClone(store.get(k)) : undefined),
       put: async (k: string, v: any) => { puts.push(k); store.set(k, structuredClone(v)); },
       delete: async (k: string) => store.delete(k),
+    deleteAll: async () => { store.clear(); },
       setAlarm: async (t: number) => { alarm = t; },
       getAlarm: async () => alarm,
       deleteAlarm: async () => { alarm = null; },

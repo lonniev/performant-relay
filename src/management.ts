@@ -14,6 +14,8 @@
 //   relay_metrics         []
 //   leaderboard_submit    [submitter_pubkey, results]   (Speedometer results; see leaderboard.ts)
 //   leaderboard_top       []
+//   placement_probe       []                  (probe eastern candidates; adopt one that reports EWR)
+//   placement_status      []                  (re-check the live eastern object's colo; retry drains)
 import { HEX64 } from './crypto';
 import { verifyNip98 } from './nip98';
 import {
@@ -29,6 +31,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 const MANAGEMENT_METHODS = [
   'supportedmethods', 'credit_account', 'revoke_account', 'register_child_key',
   'unregister_child_key', 'account_status', 'relay_metrics', 'leaderboard_submit', 'leaderboard_top',
+  'placement_probe', 'placement_status',
 ] as const;
 
 const CORS = {
@@ -63,6 +66,8 @@ const isErr = (v: unknown): v is { error: string } => typeof v === 'object' && v
 export interface ManagementDeps {
   /** Live metrics from the single RelayDO, including unflushed usage. */
   relayMetrics: () => Promise<Record<string, unknown> & { pending_usage?: Record<string, number> }>;
+  placementProbe?: () => Promise<unknown>;
+  placementStatus?: () => Promise<unknown>;
   now?: () => number;
 }
 
@@ -192,6 +197,14 @@ async function dispatch(method: string, params: unknown[], db: D1Database, now: 
       const r = await submitResults(db, submitter, params[1], now);
       return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
     }
+
+    case 'placement_probe':
+      if (!deps.placementProbe) return { error: 'placement probe unavailable', status: 503 };
+      return { result: await deps.placementProbe() };
+
+    case 'placement_status':
+      if (!deps.placementStatus) return { error: 'placement status unavailable', status: 503 };
+      return { result: await deps.placementStatus() };
 
     case 'leaderboard_top':
       return { result: { board: await topLeaderboard(db, now) } };
