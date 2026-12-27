@@ -39,3 +39,14 @@ Deploy, with Lonnie's OK:
 5. Rollback: `npx wrangler rollback` to the previous version. New connections then go to
    `relay-enam-v2` again, but hibernated sockets on the regional objects can stay attached under the
    old code, cut off from it, until their clients reconnect. Prefer fixing forward.
+
+## Speedometer races run in the MCP
+
+Deploy the relay **before** the MCP's `performantrelay_run_race`, with Lonnie's OK:
+
+1. Merge the PR after CI is green.
+2. From a clean checkout of `main`: `npm ci && npm run check:bundle && npx wrangler deploy --message "performant-relay MCP races (main <sha>)"`.
+3. Deploy the MCP and its console. Then `npx wrangler d1 migrations apply performant-relay --remote`
+   clears the old leaderboard, so no browser submission from the old console lands after the clear.
+4. Rollback: `npx wrangler rollback`. The old code bills operator race pings again, which an MCP race
+   then reports as not delivered; the cleared rows do not come back.

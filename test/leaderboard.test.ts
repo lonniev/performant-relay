@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
-  checkResult, LEADERBOARD_WINDOW_SECONDS, normalizeRelayUrl, pruneLeaderboard, submitResults,
-  SUBMISSIONS_PER_WINDOW, SUBMISSION_WINDOW_SECONDS, topLeaderboard,
+  checkResult, checkSubmission, LEADERBOARD_WINDOW_SECONDS, MAX_RESULTS_PER_SUBMISSION, normalizeRelayUrl, pruneLeaderboard, submitResults,
+  topLeaderboard,
 } from '../src/leaderboard';
 import { handleManagement } from '../src/management';
 import { ensureSchema } from '../src/store';
@@ -53,12 +53,20 @@ describe('plausibility', () => {
       .toEqual({ error: expect.stringContaining('delivered every attempted ping') });
   });
 
-  it('rejects round trips that no real browser race can produce', () => {
-    expect(checkResult(clean('wss://a.example', 3))).toEqual({ error: expect.stringContaining('under 5 ms') });
+  it('rejects round trips that no race can produce, but keeps a nearby relay\'s few milliseconds', () => {
+    expect(checkResult(clean('wss://a.example', 3))).toMatchObject({ p50_ms: 3 });
     expect(checkResult({ relay_url: 'wss://a.example', attempted: 5, deliver_ms: [80, 80, 80, 80, 5001] }))
       .toEqual({ error: expect.stringContaining('between 0 and 5000 ms') });
     expect(checkResult({ relay_url: 'wss://a.example', attempted: 5, deliver_ms: [80, 80, 80, 80, null] }))
       .toEqual({ error: expect.stringContaining('between 0 and 5000 ms') });
+  });
+});
+
+describe('race size', () => {
+  it('takes PerformantRelay plus up to five competitors in one race', () => {
+    const race = (n: number) => Array.from({ length: n }, (_, i) => clean(`wss://r${i}.example`, 80 + i));
+    expect(MAX_RESULTS_PER_SUBMISSION).toBe(6);
+    expect(checkSubmission(race(6))).toHaveLength(6);
   });
 });
 
@@ -96,38 +104,32 @@ describe('submitResults', () => {
     expect(await topLeaderboard(db, after)).toHaveLength(1);
   });
 
-  it('refuses an ineligible race outright, storing nothing and spending no rate limit', async () => {
+  it('refuses an ineligible race outright, storing nothing', async () => {
     const db = await freshDb();
     const out = await submitResults(db, alice, [clean('wss://a.example', 80), { ...clean('wss://b.example', 80), attempted: 10 }], NOW);
     expect(out).toEqual({ ok: false, error: expect.stringContaining('wss://b.example') });
     expect(rows(db)).toEqual([]);
-    expect(db.raw.prepare('SELECT COUNT(*) AS n FROM race_submitters').get().n).toBe(0);
     expect(await submitResults(db, alice, [clean('wss://a.example', 80), clean('wss://a.example/', 90)], NOW))
       .toEqual({ ok: false, error: expect.stringContaining('appears twice') });
-    expect(await submitResults(db, alice, [1, 2, 3, 4, 5].map(i => clean(`wss://r${i}.example`, 80)), NOW))
-      .toEqual({ ok: false, error: expect.stringContaining('1 to 4') });
+    expect(await submitResults(db, alice, [1, 2, 3, 4, 5, 6, 7].map(i => clean(`wss://r${i}.example`, 80)), NOW))
+      .toEqual({ ok: false, error: expect.stringContaining('1 to 6') });
   });
 
-  it('rate-limits each npub per hour, and the window resets', async () => {
+  it('records every race an npub submits, however many', async () => {
     const db = await freshDb();
-    for (let i = 0; i < SUBMISSIONS_PER_WINDOW; i++) {
+    for (let i = 0; i < 50; i++) {
       expect((await submitResults(db, alice, [clean('wss://a.example', 80)], NOW + i)).ok).toBe(true);
     }
-    expect(await submitResults(db, alice, [clean('wss://a.example', 80)], NOW + 100))
-      .toEqual({ ok: false, error: expect.stringContaining('rate limited') });
-    expect((await submitResults(db, bob, [clean('wss://a.example', 80)], NOW + 100)).ok).toBe(true);
-    expect((await submitResults(db, alice, [clean('wss://a.example', 80)], NOW + SUBMISSION_WINDOW_SECONDS)).ok).toBe(true);
   });
 });
 
 describe('pruneLeaderboard (daily cron)', () => {
-  it('drops expired rows and spent rate-limit windows', async () => {
+  it('drops expired rows', async () => {
     const db = await freshDb();
     await submitResults(db, alice, [clean('wss://a.example', 80)], NOW);
     await submitResults(db, bob, [clean('wss://b.example', 90)], NOW + LEADERBOARD_WINDOW_SECONDS - 10);
-    await pruneLeaderboard(db, NOW + LEADERBOARD_WINDOW_SECONDS + SUBMISSION_WINDOW_SECONDS);
+    await pruneLeaderboard(db, NOW + LEADERBOARD_WINDOW_SECONDS + 1);
     expect(rows(db)).toEqual([{ relay_url: 'wss://b.example', p50_ms: 90 }]);
-    expect(db.raw.prepare('SELECT pubkey FROM race_submitters').all()).toEqual([]);
   });
 });
 

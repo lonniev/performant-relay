@@ -1,36 +1,30 @@
-// Speedometer leaderboard: the best browser-measured round trip per relay, top 5, last 30 days.
+// Speedometer leaderboard: the best round trip per relay, top 5, last 30 days.
 //
 // Nothing here is history. Every write prunes to the current best five relays
 // recorded in the last 30 days, and the daily cron prunes again, so the table
 // never holds more than LEADERBOARD_SIZE rows for long.
 //
-// Results come from browsers, so they are checked, not trusted: the MCP only
-// forwards a submission from a proven patron npub, and this module recomputes
-// each p50 from the raw per-ping round trips, rejects implausible values,
-// requires every attempted ping to have been delivered, keeps one row per relay,
-// and rate-limits each submitter.
+// Every result comes from a race the MCP ran itself (performantrelay_run_race),
+// submitted with the operator key for the patron npub that asked for it. This
+// module still recomputes each p50 from the raw per-ping round trips, rejects
+// implausible values, requires every attempted ping to have been delivered,
+// and keeps one row per relay. Races are not rate-limited; pricing can do that if needed.
 import { percentile } from './metrics';
 
 export const LEADERBOARD_SIZE = 5;
 export const LEADERBOARD_WINDOW_SECONDS = 30 * 86400;
 /** The ping counts the Speedometer offers. */
 export const PING_COUNTS: readonly number[] = [5, 10, 20];
-/** A browser-to-relay round trip under this is not a real network measurement. */
-export const MIN_ROUND_TRIP_MS = 5;
-/** The Speedometer gives up on a ping after 5 s, so no delivered ping can be slower. */
+/** A race gives up on a ping after 5 s, so no delivered ping can be slower. */
 export const MAX_ROUND_TRIP_MS = 5000;
-/** PerformantRelay plus three public competitors. */
-export const MAX_RESULTS_PER_SUBMISSION = 4;
-export const SUBMISSIONS_PER_WINDOW = 12;
-export const SUBMISSION_WINDOW_SECONDS = 3600;
+/** PerformantRelay plus at most five competitors, as performantrelay_run_race allows. */
+export const MAX_RESULTS_PER_SUBMISSION = 6;
 const MAX_URL_LENGTH = 200;
 
 export const LEADERBOARD_SCHEMA: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS race_leaderboard (
     relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
     submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS race_submitters (
-    pubkey TEXT PRIMARY KEY, window_start INTEGER NOT NULL, submissions INTEGER NOT NULL)`,
 ];
 
 export interface LeaderboardEntry {
@@ -90,7 +84,6 @@ export function checkResult(raw: unknown): CheckedResult | { error: string } {
     samples.push(ms);
   }
   const p50 = percentile(samples, 50) as number;
-  if (p50 < MIN_ROUND_TRIP_MS) return { error: `${url}: a round-trip p50 under ${MIN_ROUND_TRIP_MS} ms is not plausible` };
   return { relay_url: url, p50_ms: round1(p50), pings: samples.length };
 }
 
@@ -133,20 +126,8 @@ export async function submitResults(db: D1Database, submitter: string, results: 
   const checked = checkSubmission(results);
   if ('error' in checked) return { ok: false, error: checked.error };
 
-  const seen = await db.prepare('SELECT window_start, submissions FROM race_submitters WHERE pubkey = ?')
-    .bind(submitter).first<{ window_start: number; submissions: number }>();
-  const inWindow = seen !== null && seen.window_start > now - SUBMISSION_WINDOW_SECONDS;
-  if (inWindow && seen!.submissions >= SUBMISSIONS_PER_WINDOW) {
-    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} race submissions per hour per npub` };
-  }
-
   const cutoff = now - LEADERBOARD_WINDOW_SECONDS;
   await db.batch([
-    inWindow
-      ? db.prepare('UPDATE race_submitters SET submissions = submissions + 1 WHERE pubkey = ?').bind(submitter)
-      : db.prepare(
-          'INSERT INTO race_submitters (pubkey, window_start, submissions) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO UPDATE SET window_start = excluded.window_start, submissions = 1',
-        ).bind(submitter, now),
     // One row per relay: a new result replaces the relay's row only when it is faster, or the old one aged out.
     ...checked.map(c => db.prepare(
       `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at) VALUES (?, ?, ?, ?, ?)
@@ -163,10 +144,7 @@ export async function submitResults(db: D1Database, submitter: string, results: 
   return { ok: true, board, ranked };
 }
 
-/** The daily cron: the same prune as every write, plus spent rate-limit windows. */
+/** The daily cron: the same prune as every write. */
 export async function pruneLeaderboard(db: D1Database, now: number): Promise<void> {
-  await db.batch([
-    ...pruneStatements(db, now),
-    db.prepare('DELETE FROM race_submitters WHERE window_start <= ?').bind(now - SUBMISSION_WINDOW_SECONDS),
-  ]);
+  await db.batch(pruneStatements(db, now));
 }

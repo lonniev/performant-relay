@@ -12,7 +12,7 @@
 //   unregister_child_key  [child_pubkey]
 //   account_status        [pubkey]            (patron or child key)
 //   relay_metrics         []
-//   leaderboard_submit    [submitter_pubkey, results]   (Speedometer results; see leaderboard.ts)
+//   leaderboard_submit    [submitter_pubkey, results]   (one race the MCP ran; see leaderboard.ts)
 //   leaderboard_top       []
 import { HEX64 } from './crypto';
 import { verifyNip98 } from './nip98';

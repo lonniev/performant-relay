@@ -1,5 +1,6 @@
 // PerformantRelay configuration. Regional routing, the protocol-kind allowlist, retention,
 // pricing and rate limits each live here once; runtime overrides come from wrangler.toml [vars].
+import { HEX64 } from './crypto';
 import type { Env } from './types';
 
 export const RELAY_VERSION = '0.1.0';
@@ -94,6 +95,13 @@ export function isCounterpartyReplyKind(kind: number): boolean {
     || (kind >= 6000 && kind <= 7000);
 }
 
+/**
+ * The official Speedometer race's pings: ephemeral NIP-46 kind 24133 events signed by the
+ * operator key the MCP already holds. Admitted unbilled, so an official race costs no patron
+ * anything and needs no funded account.
+ */
+export const OFFICIAL_RACE_PROBE_KIND = 24133;
+
 // ---------------------------------------------------------------------------
 // OK / CLOSED messages
 // ---------------------------------------------------------------------------
@@ -138,6 +146,14 @@ export interface RelayConfig {
   inboundIpLimitPerMin: number;
   inboundRecipientLimitPerMin: number;
   retentionSeconds: { giftWrap: number; dvm: number; nwcInfo: number; other: number };
+  /** OPERATOR_PUBKEY as lowercase hex, or null when it is not configured. */
+  operatorPubkey: string | null;
+}
+
+/** The operator's hex pubkey from OPERATOR_PUBKEY (a public key, not a secret), or null. */
+export function operatorPubkey(env: Partial<Env> | undefined): string | null {
+  const v = (env?.OPERATOR_PUBKEY || '').trim().toLowerCase();
+  return HEX64.test(v) ? v : null;
 }
 
 function num(value: string | undefined, fallback: number, min = 0): number {
@@ -169,6 +185,7 @@ export function resolveConfig(env: Partial<Env> | undefined): RelayConfig {
       nwcInfo: num(e.RETENTION_NWC_INFO_DAYS, DEFAULT_RETENTION_DAYS.nwcInfo) * DAY,
       other: num(e.RETENTION_DEFAULT_DAYS, DEFAULT_RETENTION_DAYS.other) * DAY,
     },
+    operatorPubkey: operatorPubkey(e),
   };
 }
 
