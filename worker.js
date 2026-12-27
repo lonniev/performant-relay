@@ -2863,15 +2863,14 @@ var LEADERBOARD_SIZE = 5;
 var LEADERBOARD_WINDOW_SECONDS = 30 * 86400;
 var PING_COUNTS = [5, 10, 20];
 var MAX_ROUND_TRIP_MS = 5e3;
-var MAX_RESULTS_PER_SUBMISSION = 4;
+var MAX_RESULTS_PER_SUBMISSION = 6;
 var SUBMISSIONS_PER_WINDOW = 12;
 var SUBMISSION_WINDOW_SECONDS = 3600;
 var MAX_URL_LENGTH = 200;
-var MAX_VANTAGE_LENGTH = 80;
 var LEADERBOARD_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS race_leaderboard (
     relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
-    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL, vantage TEXT)`,
+    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS race_submitters (
     pubkey TEXT PRIMARY KEY, window_start INTEGER NOT NULL, submissions INTEGER NOT NULL)`
 ];
@@ -2936,57 +2935,43 @@ function checkSubmission(results) {
   return checked;
 }
 __name(checkSubmission, "checkSubmission");
-function checkVantage(value) {
-  const v = typeof value === "string" ? value.trim() : "";
-  if (!v || v.length > MAX_VANTAGE_LENGTH || /[\u0000-\u001f\u007f]/.test(v)) {
-    return { error: `vantage must be a printable label of 1 to ${MAX_VANTAGE_LENGTH} characters` };
-  }
-  return v;
-}
-__name(checkVantage, "checkVantage");
 function pruneStatements(db, now) {
   return [
     db.prepare("DELETE FROM race_leaderboard WHERE recorded_at < ?").bind(now - LEADERBOARD_WINDOW_SECONDS),
     db.prepare(
-      `DELETE FROM race_leaderboard WHERE vantage IS NOT NULL AND relay_url NOT IN
-         (SELECT relay_url FROM race_leaderboard WHERE vantage IS NOT NULL ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?)`
+      "DELETE FROM race_leaderboard WHERE relay_url NOT IN (SELECT relay_url FROM race_leaderboard ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?)"
     ).bind(LEADERBOARD_SIZE)
   ];
 }
 __name(pruneStatements, "pruneStatements");
 async function topLeaderboard(db, now) {
   const { results } = await db.prepare(
-    `SELECT relay_url, p50_ms, pings, submitter_pubkey, recorded_at, vantage FROM race_leaderboard
-     WHERE vantage IS NOT NULL AND recorded_at >= ? ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?`
+    "SELECT relay_url, p50_ms, pings, submitter_pubkey, recorded_at FROM race_leaderboard WHERE recorded_at >= ? ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?"
   ).bind(now - LEADERBOARD_WINDOW_SECONDS, LEADERBOARD_SIZE).all();
   return (results ?? []).map((row, i) => ({ rank: i + 1, ...row }));
 }
 __name(topLeaderboard, "topLeaderboard");
-async function recordResults(db, submitter, vantage, results, now) {
-  const where = checkVantage(vantage);
-  if (typeof where !== "string")
-    return { ok: false, error: where.error };
+async function submitResults(db, submitter, results, now) {
   const checked = checkSubmission(results);
   if ("error" in checked)
     return { ok: false, error: checked.error };
   const seen = await db.prepare("SELECT window_start, submissions FROM race_submitters WHERE pubkey = ?").bind(submitter).first();
   const inWindow = seen !== null && seen.window_start > now - SUBMISSION_WINDOW_SECONDS;
   if (inWindow && seen.submissions >= SUBMISSIONS_PER_WINDOW) {
-    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} official races recorded per hour per npub` };
+    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} race submissions per hour per npub` };
   }
   const cutoff = now - LEADERBOARD_WINDOW_SECONDS;
   await db.batch([
     inWindow ? db.prepare("UPDATE race_submitters SET submissions = submissions + 1 WHERE pubkey = ?").bind(submitter) : db.prepare(
       "INSERT INTO race_submitters (pubkey, window_start, submissions) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO UPDATE SET window_start = excluded.window_start, submissions = 1"
     ).bind(submitter, now),
-    // One row per relay: a new result replaces the relay's row only when it is faster, the old one
-    // aged out, or the old one is a pre-official browser result.
+    // One row per relay: a new result replaces the relay's row only when it is faster, or the old one aged out.
     ...checked.map((c) => db.prepare(
-      `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at, vantage) VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(relay_url) DO UPDATE SET p50_ms = excluded.p50_ms, pings = excluded.pings,
-         submitter_pubkey = excluded.submitter_pubkey, recorded_at = excluded.recorded_at, vantage = excluded.vantage
-       WHERE excluded.p50_ms < race_leaderboard.p50_ms OR race_leaderboard.recorded_at < ? OR race_leaderboard.vantage IS NULL`
-    ).bind(c.relay_url, c.p50_ms, c.pings, submitter, now, where, cutoff)),
+         submitter_pubkey = excluded.submitter_pubkey, recorded_at = excluded.recorded_at
+       WHERE excluded.p50_ms < race_leaderboard.p50_ms OR race_leaderboard.recorded_at < ?`
+    ).bind(c.relay_url, c.p50_ms, c.pings, submitter, now, cutoff)),
     ...pruneStatements(db, now)
   ]);
   const board = await topLeaderboard(db, now);
@@ -2995,7 +2980,7 @@ async function recordResults(db, submitter, vantage, results, now) {
     ranked[c.relay_url] = board.find((e) => e.relay_url === c.relay_url && e.recorded_at === now && e.submitter_pubkey === submitter)?.rank ?? null;
   return { ok: true, board, ranked };
 }
-__name(recordResults, "recordResults");
+__name(submitResults, "submitResults");
 async function pruneLeaderboard(db, now) {
   await db.batch([
     ...pruneStatements(db, now),
@@ -4689,7 +4674,7 @@ var MANAGEMENT_METHODS = [
   "unregister_child_key",
   "account_status",
   "relay_metrics",
-  "leaderboard_record",
+  "leaderboard_submit",
   "leaderboard_top"
 ];
 var CORS = {
@@ -4721,8 +4706,8 @@ var isErr = /* @__PURE__ */ __name((v) => typeof v === "object" && v !== null &&
 async function handleManagement(request, env, deps) {
   if (request.method !== "POST")
     return rpc({ error: "method not allowed" }, 405);
-  const operator = operatorPubkey(env);
-  if (!operator)
+  const operator = (env.OPERATOR_PUBKEY || "").trim().toLowerCase();
+  if (!HEX64.test(operator))
     return rpc({ error: "management API disabled: OPERATOR_PUBKEY is not configured" }, 503);
   const body = new Uint8Array(await request.arrayBuffer());
   if (body.byteLength > MAX_BODY_BYTES)
@@ -4852,11 +4837,11 @@ async function dispatch(method, params, db, now, deps) {
         }
       };
     }
-    case "leaderboard_record": {
+    case "leaderboard_submit": {
       const submitter = pubkeyParam(params, 0, "submitter_pubkey");
       if (isErr(submitter))
         return submitter;
-      const r = await recordResults(db, submitter, params[1], params[2], now);
+      const r = await submitResults(db, submitter, params[1], now);
       return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
     }
     case "leaderboard_top":

@@ -1,20 +1,14 @@
-// Speedometer leaderboard: the best official round trip per relay, top 5, last 30 days.
-//
-// Only official races are recorded. The MCP runs them itself, from one fixed
-// vantage point (its host, e.g. "AWS us-east-1 (Virginia)"), and records them
-// through the operator-signed management API with the npub that asked for the
-// race and that vantage point. Browsers no longer submit results.
+// Speedometer leaderboard: the best round trip per relay, top 5, last 30 days.
 //
 // Nothing here is history. Every write prunes to the current best five relays
 // recorded in the last 30 days, and the daily cron prunes again, so the table
-// never holds more than LEADERBOARD_SIZE official rows for long. A row without a
-// vantage point is a browser result from before official races: it is never
-// shown or ranked, an official result for its relay replaces it, and the 30-day
-// prune removes it.
+// never holds more than LEADERBOARD_SIZE rows for long.
 //
-// Each result is still checked: p50 is recomputed from the raw per-ping round
-// trips, every attempted ping must have been delivered, one row is kept per
-// relay, and each requesting npub may record a bounded number of races an hour.
+// Every result comes from a race the MCP ran itself (performantrelay_run_race),
+// submitted with the operator key for the patron npub that asked for it. This
+// module still recomputes each p50 from the raw per-ping round trips, rejects
+// implausible values, requires every attempted ping to have been delivered,
+// keeps one row per relay, and rate-limits each submitter.
 import { percentile } from './metrics';
 
 export const LEADERBOARD_SIZE = 5;
@@ -23,18 +17,16 @@ export const LEADERBOARD_WINDOW_SECONDS = 30 * 86400;
 export const PING_COUNTS: readonly number[] = [5, 10, 20];
 /** A race gives up on a ping after 5 s, so no delivered ping can be slower. */
 export const MAX_ROUND_TRIP_MS = 5000;
-/** PerformantRelay plus three public competitors. */
-export const MAX_RESULTS_PER_SUBMISSION = 4;
+/** PerformantRelay plus at most five competitors, as performantrelay_run_race allows. */
+export const MAX_RESULTS_PER_SUBMISSION = 6;
 export const SUBMISSIONS_PER_WINDOW = 12;
 export const SUBMISSION_WINDOW_SECONDS = 3600;
 const MAX_URL_LENGTH = 200;
-/** "AWS us-east-1 (Virginia)": a short, printable label for where the race ran. */
-export const MAX_VANTAGE_LENGTH = 80;
 
 export const LEADERBOARD_SCHEMA: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS race_leaderboard (
     relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
-    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL, vantage TEXT)`,
+    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS race_submitters (
     pubkey TEXT PRIMARY KEY, window_start INTEGER NOT NULL, submissions INTEGER NOT NULL)`,
 ];
@@ -44,11 +36,8 @@ export interface LeaderboardEntry {
   relay_url: string;
   p50_ms: number;
   pings: number;
-  /** The npub (hex) that asked for the official race. */
   submitter_pubkey: string;
   recorded_at: number;
-  /** Where the race ran from, e.g. "AWS us-east-1 (Virginia)". */
-  vantage: string;
 }
 
 export interface CheckedResult {
@@ -116,47 +105,28 @@ export function checkSubmission(results: unknown): CheckedResult[] | { error: st
   return checked;
 }
 
-/** The vantage point, trimmed: printable, non-empty and short. */
-export function checkVantage(value: unknown): string | { error: string } {
-  const v = typeof value === 'string' ? value.trim() : '';
-  if (!v || v.length > MAX_VANTAGE_LENGTH || /[\u0000-\u001f\u007f]/.test(v)) {
-    return { error: `vantage must be a printable label of 1 to ${MAX_VANTAGE_LENGTH} characters` };
-  }
-  return v;
-}
-
-/** Drop rows older than 30 days, then every official row below the best five. */
+/** Drop rows older than 30 days, then everything below the best five. */
 function pruneStatements(db: D1Database, now: number): D1PreparedStatement[] {
   return [
     db.prepare('DELETE FROM race_leaderboard WHERE recorded_at < ?').bind(now - LEADERBOARD_WINDOW_SECONDS),
     db.prepare(
-      `DELETE FROM race_leaderboard WHERE vantage IS NOT NULL AND relay_url NOT IN
-         (SELECT relay_url FROM race_leaderboard WHERE vantage IS NOT NULL ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?)`,
+      'DELETE FROM race_leaderboard WHERE relay_url NOT IN (SELECT relay_url FROM race_leaderboard ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?)',
     ).bind(LEADERBOARD_SIZE),
   ];
 }
 
 export async function topLeaderboard(db: D1Database, now: number): Promise<LeaderboardEntry[]> {
   const { results } = await db.prepare(
-    `SELECT relay_url, p50_ms, pings, submitter_pubkey, recorded_at, vantage FROM race_leaderboard
-     WHERE vantage IS NOT NULL AND recorded_at >= ? ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?`,
+    'SELECT relay_url, p50_ms, pings, submitter_pubkey, recorded_at FROM race_leaderboard WHERE recorded_at >= ? ORDER BY p50_ms ASC, recorded_at ASC LIMIT ?',
   ).bind(now - LEADERBOARD_WINDOW_SECONDS, LEADERBOARD_SIZE).all<Omit<LeaderboardEntry, 'rank'>>();
   return (results ?? []).map((row, i) => ({ rank: i + 1, ...row }));
 }
 
-export type RecordOutcome =
+export type SubmitOutcome =
   | { ok: true; board: LeaderboardEntry[]; ranked: Record<string, number | null> }
   | { ok: false; error: string };
 
-/**
- * Records one official race: `submitter` is the npub (hex) that asked for it,
- * `vantage` where it ran from. The caller is the operator, through NIP-86.
- */
-export async function recordResults(
-  db: D1Database, submitter: string, vantage: unknown, results: unknown, now: number,
-): Promise<RecordOutcome> {
-  const where = checkVantage(vantage);
-  if (typeof where !== 'string') return { ok: false, error: where.error };
+export async function submitResults(db: D1Database, submitter: string, results: unknown, now: number): Promise<SubmitOutcome> {
   const checked = checkSubmission(results);
   if ('error' in checked) return { ok: false, error: checked.error };
 
@@ -164,7 +134,7 @@ export async function recordResults(
     .bind(submitter).first<{ window_start: number; submissions: number }>();
   const inWindow = seen !== null && seen.window_start > now - SUBMISSION_WINDOW_SECONDS;
   if (inWindow && seen!.submissions >= SUBMISSIONS_PER_WINDOW) {
-    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} official races recorded per hour per npub` };
+    return { ok: false, error: `rate limited: at most ${SUBMISSIONS_PER_WINDOW} race submissions per hour per npub` };
   }
 
   const cutoff = now - LEADERBOARD_WINDOW_SECONDS;
@@ -174,14 +144,13 @@ export async function recordResults(
       : db.prepare(
           'INSERT INTO race_submitters (pubkey, window_start, submissions) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO UPDATE SET window_start = excluded.window_start, submissions = 1',
         ).bind(submitter, now),
-    // One row per relay: a new result replaces the relay's row only when it is faster, the old one
-    // aged out, or the old one is a pre-official browser result.
+    // One row per relay: a new result replaces the relay's row only when it is faster, or the old one aged out.
     ...checked.map(c => db.prepare(
-      `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at, vantage) VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO race_leaderboard (relay_url, p50_ms, pings, submitter_pubkey, recorded_at) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(relay_url) DO UPDATE SET p50_ms = excluded.p50_ms, pings = excluded.pings,
-         submitter_pubkey = excluded.submitter_pubkey, recorded_at = excluded.recorded_at, vantage = excluded.vantage
-       WHERE excluded.p50_ms < race_leaderboard.p50_ms OR race_leaderboard.recorded_at < ? OR race_leaderboard.vantage IS NULL`,
-    ).bind(c.relay_url, c.p50_ms, c.pings, submitter, now, where, cutoff)),
+         submitter_pubkey = excluded.submitter_pubkey, recorded_at = excluded.recorded_at
+       WHERE excluded.p50_ms < race_leaderboard.p50_ms OR race_leaderboard.recorded_at < ?`,
+    ).bind(c.relay_url, c.p50_ms, c.pings, submitter, now, cutoff)),
     ...pruneStatements(db, now),
   ]);
 

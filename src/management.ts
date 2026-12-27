@@ -12,15 +12,14 @@
 //   unregister_child_key  [child_pubkey]
 //   account_status        [pubkey]            (patron or child key)
 //   relay_metrics         []
-//   leaderboard_record    [submitter_pubkey, vantage, results]   (one official race the MCP ran; see leaderboard.ts)
+//   leaderboard_submit    [submitter_pubkey, results]   (one race the MCP ran; see leaderboard.ts)
 //   leaderboard_top       []
-import { operatorPubkey } from './config';
 import { HEX64 } from './crypto';
 import { verifyNip98 } from './nip98';
 import {
   creditAccount, getAccount, listChildKeys, resolveKeys, revokeAccount, registerChildKey, unregisterChildKey,
 } from './accounts';
-import { recordResults, topLeaderboard } from './leaderboard';
+import { submitResults, topLeaderboard } from './leaderboard';
 import { ensureSchema } from './store';
 import type { Env } from './types';
 
@@ -29,7 +28,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 
 const MANAGEMENT_METHODS = [
   'supportedmethods', 'credit_account', 'revoke_account', 'register_child_key',
-  'unregister_child_key', 'account_status', 'relay_metrics', 'leaderboard_record', 'leaderboard_top',
+  'unregister_child_key', 'account_status', 'relay_metrics', 'leaderboard_submit', 'leaderboard_top',
 ] as const;
 
 const CORS = {
@@ -69,8 +68,8 @@ export interface ManagementDeps {
 
 export async function handleManagement(request: Request, env: Env, deps: ManagementDeps): Promise<Response> {
   if (request.method !== 'POST') return rpc({ error: 'method not allowed' }, 405);
-  const operator = operatorPubkey(env);
-  if (!operator) return rpc({ error: 'management API disabled: OPERATOR_PUBKEY is not configured' }, 503);
+  const operator = (env.OPERATOR_PUBKEY || '').trim().toLowerCase();
+  if (!HEX64.test(operator)) return rpc({ error: 'management API disabled: OPERATOR_PUBKEY is not configured' }, 503);
 
   const body = new Uint8Array(await request.arrayBuffer());
   if (body.byteLength > MAX_BODY_BYTES) return rpc({ error: 'request body too large' }, 413);
@@ -187,10 +186,10 @@ async function dispatch(method: string, params: unknown[], db: D1Database, now: 
       };
     }
 
-    case 'leaderboard_record': {
+    case 'leaderboard_submit': {
       const submitter = pubkeyParam(params, 0, 'submitter_pubkey');
       if (isErr(submitter)) return submitter;
-      const r = await recordResults(db, submitter, params[1], params[2], now);
+      const r = await submitResults(db, submitter, params[1], now);
       return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
     }
 

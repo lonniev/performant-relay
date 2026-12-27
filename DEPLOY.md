@@ -40,16 +40,13 @@ Deploy, with Lonnie's OK:
    `relay-enam-v2` again, but hibernated sockets on the regional objects can stay attached under the
    old code, cut off from it, until their clients reconnect. Prefer fixing forward.
 
-## Official Speedometer races
+## Speedometer races run in the MCP
 
-The leaderboard takes only official races, recorded by the MCP with `leaderboard_record`.
-Deploy the relay **before** the MCP, with Lonnie's OK:
+Deploy the relay **before** the MCP's `performantrelay_run_race`, with Lonnie's OK:
 
 1. Merge the PR after CI is green.
-2. `npx wrangler d1 migrations apply performant-relay --remote` (adds `race_leaderboard.vantage`).
-   The Worker's leaderboard queries need the column, so apply it first; the data plane does not.
-3. From a clean checkout of `main`: `npm ci && npm run check:bundle && npx wrangler deploy --message "performant-relay official races (main <sha>)"`.
-4. Until the MCP with `run_race` is deployed, the console's old "submit" path gets "unsupported method"
-   and shows "Not recorded"; races themselves are unaffected. Deploy the MCP next.
-5. Rollback: `npx wrangler rollback`. The added column is harmless to the old code, which ignores it;
-   official rows written meanwhile then show on the old board too.
+2. From a clean checkout of `main`: `npm ci && npm run check:bundle && npx wrangler deploy --message "performant-relay MCP races (main <sha>)"`.
+3. Deploy the MCP and its console. Then `npx wrangler d1 migrations apply performant-relay --remote`
+   clears the old leaderboard, so no browser submission from the old console lands after the clear.
+4. Rollback: `npx wrangler rollback`. The old code bills operator race pings again, which an MCP race
+   then reports as not delivered; the cleared rows do not come back.

@@ -76,7 +76,7 @@ the hot store or D1. `13194` is replaceable: only the newest per pubkey is kept.
 
 | Author | Result |
 | --- | --- |
-| `OPERATOR_PUBKEY`, sending `24133` | An official Speedometer race ping from the MCP: accepted **without billing**. Any other kind from the operator key follows the rows below. |
+| `OPERATOR_PUBKEY`, sending `24133` | A Speedometer race ping from the MCP's `performantrelay_run_race`: accepted **without billing**. Any other kind from the operator key follows the rows below. |
 | Funded patron key, or a registered child key of a funded patron | Accepted and billed to the patron, if the account is not revoked or expired and has credit. Exhausted or expired: `blocked: credits exhausted — top up at performantrelay.tollbooth-dpyc.com`. Revoked: `blocked: account revoked`. |
 | Anyone else, sending `1059`, `23195`, `24133`, `6000–6999` or `7000` with a `p` tag naming an active patron or child key | Accepted **without billing** the recipient, limited per client IP and per recipient. |
 | Anything else | `blocked: pubkey not funded — purchase relay usage at performantrelay.tollbooth-dpyc.com` |
@@ -112,8 +112,8 @@ signed by `OPERATOR_PUBKEY`. No new shared secret is needed.
 | `unregister_child_key` | `[child_pubkey]` |
 | `account_status` | `[pubkey]` (patron or child key), including pending unflushed usage summed across regions |
 | `relay_metrics` | p50/p95 accept latency, uptime, active sockets, event counters, account totals, merged across regions, plus a per-region `regions` breakdown (an unreachable region shows its error) |
-| `leaderboard_record` | `[submitter_pubkey, vantage, results]`: one official race the MCP ran, from `vantage` (e.g. `"AWS us-east-1 (Virginia)"`), for the npub that asked for it. Each result is `{relay_url, attempted: 5/10/20, deliver_ms: [...]}` with every attempted ping delivered; p50 is recomputed here; 12 races an hour per npub |
-| `leaderboard_top` | The best official p50 per relay, top 5, last 30 days, each with its vantage point |
+| `leaderboard_submit` | `[submitter_pubkey, results]`: one race the MCP ran for the npub that asked for it, PerformantRelay plus up to 5 competitors. Each result is `{relay_url, attempted: 5/10/20, deliver_ms: [...]}` with every attempted ping delivered; p50 is recomputed here; 12 races an hour per npub |
+| `leaderboard_top` | The best p50 per relay, top 5, last 30 days |
 
 ## Reads
 
