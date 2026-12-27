@@ -2,6 +2,11 @@
 
 ## 0.1.0 — unreleased
 
+- Cut EVENT/REQ latency by serving reads and writes from `RelayDO` SQLite, fanning out immediately, and archiving to D1 with `waitUntil`. Cold start hydrates non-expired D1 events once; retention still prunes the hot store.
+- Keep live subscriptions in memory and in the WebSocket attachment when they fit, writing `subs:<session>` only when the set spills past the attachment limit.
+- Cache unfunded pubkey misses across the 15 s admission TTL, including through metering-flush invalidation, and skip hot-path `ensureSchema` unless D1 reports a missing table.
+- Edge-cache NIP-11 responses for 300 s.
+- Recreate the relay Durable Object as `relay-enam-v2` with `locationHint: "enam"` so it sits next to the ENAM D1 database.
 - Phase 1 of PerformantRelay, evolved from tollbooth-relay at ad7d77f.
 - Single hibernatable `RelayDO`; custom domain `performant.tollbooth-dpyc.org`; `workers_dev = false`; no apex or NIP-05 serving.
 - Explicit protocol-kind allowlist.

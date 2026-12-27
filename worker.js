@@ -5,6 +5,9 @@ var __name = (target, value) => __defProp(target, "name", { value, configurable:
 var RELAY_VERSION = "0.1.0";
 var RELAY_HOST = "performant.tollbooth-dpyc.org";
 var CONSOLE_URL = "https://performantrelay.tollbooth-dpyc.com";
+var RELAY_DO_NAME = "relay-enam-v2";
+var RELAY_DO_LOCATION_HINT = "enam";
+var WS_ATTACHMENT_LIMIT_BYTES = 16384;
 var DELETION_KIND = 5;
 var GIFT_WRAP_KIND = 1059;
 var PROTOCOL_KINDS = [
@@ -1512,13 +1515,13 @@ var DER = {
         throw new E("tlv.encode: wrong tag");
       if (data.length < 2 || data[pos++] !== tag)
         throw new E("tlv.decode: wrong tlv");
-      const first = data[pos++];
-      const isLong = !!(first & 128);
+      const first2 = data[pos++];
+      const isLong = !!(first2 & 128);
       let length = 0;
       if (!isLong)
-        length = first;
+        length = first2;
       else {
-        const lenLen = first & 127;
+        const lenLen = first2 & 127;
         if (!lenLen)
           throw new E("tlv.decode(long): indefinite length not supported");
         if (lenLen > 4)
@@ -2776,6 +2779,22 @@ function ensureSchema(db) {
   return ready;
 }
 __name(ensureSchema, "ensureSchema");
+function isMissingRelationError(error) {
+  const message = String(error?.message ?? error);
+  return /no such table/i.test(message);
+}
+__name(isMissingRelationError, "isMissingRelationError");
+async function withD1Schema(db, op) {
+  try {
+    return await op();
+  } catch (error) {
+    if (!isMissingRelationError(error))
+      throw error;
+    await ensureSchema(db);
+    return await op();
+  }
+}
+__name(withD1Schema, "withD1Schema");
 var EVENT_COLS = "e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig";
 function rowToEvent(row) {
   return {
@@ -2823,22 +2842,16 @@ async function saveEvent(event, env) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`
       ).bind(event.id, event.pubkey, event.created_at, event.kind, JSON.stringify(event.tags), event.content, event.sig, expirationOf(event.tags))
     ];
-    const seen = /* @__PURE__ */ new Set();
-    for (const tag of event.tags) {
-      if (!Array.isArray(tag) || typeof tag[0] !== "string" || tag[0].length === 0 || tag[0].length > 1)
-        continue;
-      const value = typeof tag[1] === "string" ? tag[1] : "";
-      const key = tag[0] + "\0" + value;
-      if (seen.has(key))
-        continue;
-      seen.add(key);
-      stmts.push(session.prepare("INSERT OR IGNORE INTO tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)").bind(event.id, tag[0], value));
+    for (const tag of indexableTags(event)) {
+      stmts.push(session.prepare("INSERT OR IGNORE INTO tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)").bind(event.id, tag.name, tag.value));
     }
     const results = await session.batch(stmts);
     if ((results[0]?.meta?.changes ?? 1) === 0)
       return { success: false, message: "duplicate: event already exists" };
     return { success: true, message: "", bookmark: session.getBookmark() ?? void 0 };
   } catch (error) {
+    if (isMissingRelationError(error))
+      throw error;
     console.error("saveEvent failed:", error);
     return { success: false, message: `error: ${error?.message ?? error}` };
   }
@@ -2858,7 +2871,7 @@ function canDelete(target, deleter) {
 }
 __name(canDelete, "canDelete");
 async function applyDeletion(event, env) {
-  const ids = [...new Set(event.tags.filter((t) => Array.isArray(t) && t[0] === "e" && typeof t[1] === "string").map((t) => t[1]))];
+  const ids = deletionTargetIds(event);
   const session = env.RELAY_DATABASE.withSession("first-primary");
   let deleted = 0;
   if (ids.length > 0) {
@@ -2883,7 +2896,7 @@ async function applyDeletion(event, env) {
 }
 __name(applyDeletion, "applyDeletion");
 var STANDARD_KEYS = /* @__PURE__ */ new Set(["ids", "authors", "kinds", "since", "until", "limit"]);
-function buildQuery(filter, nowSeconds) {
+function buildQuery(filter, nowSeconds, tagTable = "tags") {
   const where = ["(e.expires_at IS NULL OR e.expires_at > ?)"];
   const params = [nowSeconds];
   const inClause = /* @__PURE__ */ __name((col, values) => {
@@ -2911,7 +2924,7 @@ function buildQuery(filter, nowSeconds) {
       where.push("0");
       continue;
     }
-    where.push(`EXISTS (SELECT 1 FROM tags t WHERE t.event_id = e.id AND t.tag_name = ? AND t.tag_value IN (${values.map(() => "?").join(",")}))`);
+    where.push(`EXISTS (SELECT 1 FROM ${tagTable} t WHERE t.event_id = e.id AND t.tag_name = ? AND t.tag_value IN (${values.map(() => "?").join(",")}))`);
     params.push(key[1], ...values);
   }
   const limit = Math.max(0, Math.min(filter.limit ?? 500, 500));
@@ -2922,46 +2935,289 @@ function buildQuery(filter, nowSeconds) {
   };
 }
 __name(buildQuery, "buildQuery");
-async function queryEvents(filters, bookmark, env, nowSeconds = Math.floor(Date.now() / 1e3)) {
-  try {
-    const session = env.RELAY_DATABASE.withSession(bookmark || "first-unconstrained");
-    const found = /* @__PURE__ */ new Map();
-    if (filters.length > 0) {
-      const stmts = filters.map((f) => {
-        const q = buildQuery(f, nowSeconds);
-        return session.prepare(q.sql).bind(...q.params);
-      });
-      const results = await session.batch(stmts);
-      for (const r of results)
-        for (const row of r.results ?? [])
-          found.set(row.id, rowToEvent(row));
-    }
-    const events = [...found.values()].sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
-    return { events, bookmark: session.getBookmark() ?? null };
-  } catch (error) {
-    console.error("queryEvents failed:", error);
-    throw error;
-  }
+function mergeQueryRows(rows) {
+  const found = /* @__PURE__ */ new Map();
+  for (const list of rows)
+    for (const row of list)
+      found.set(row.id, rowToEvent(row));
+  return [...found.values()].sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
 }
-__name(queryEvents, "queryEvents");
+__name(mergeQueryRows, "mergeQueryRows");
+function prunePredicates(retention, nowSeconds) {
+  return {
+    expired: { cond: "expires_at IS NOT NULL AND expires_at <= ?", params: [nowSeconds] },
+    byAge: [
+      { cond: "kind = ? AND created_at < ?", params: [GIFT_WRAP_KIND, nowSeconds - retention.giftWrap] },
+      { cond: "kind BETWEEN 5000 AND 7000 AND created_at < ?", params: [nowSeconds - retention.dvm] },
+      { cond: "kind = 13194 AND created_at < ?", params: [nowSeconds - retention.nwcInfo] },
+      { cond: "kind NOT IN (1059, 13194) AND kind NOT BETWEEN 5000 AND 7000 AND created_at < ?", params: [nowSeconds - retention.other] }
+    ]
+  };
+}
+__name(prunePredicates, "prunePredicates");
 async function pruneEvents(db, retention, nowSeconds = Math.floor(Date.now() / 1e3)) {
   await ensureSchema(db);
-  const run = /* @__PURE__ */ __name(async (cond, params) => {
+  const run2 = /* @__PURE__ */ __name(async (cond, params) => {
     const ids = (await db.prepare(`SELECT id FROM events WHERE ${cond}`).bind(...params).all()).results.map((r) => r.id);
     for (let i = 0; i < ids.length; i += 40) {
       await db.batch(deleteStatements(db, ids.slice(i, i + 40)));
     }
     return ids.length;
   }, "run");
-  const expired = await run("expires_at IS NOT NULL AND expires_at <= ?", [nowSeconds]);
+  const predicates = prunePredicates(retention, nowSeconds);
+  const expired = await run2(predicates.expired.cond, predicates.expired.params);
   let byAge = 0;
-  byAge += await run("kind = ? AND created_at < ?", [GIFT_WRAP_KIND, nowSeconds - retention.giftWrap]);
-  byAge += await run("kind BETWEEN 5000 AND 7000 AND created_at < ?", [nowSeconds - retention.dvm]);
-  byAge += await run("kind = 13194 AND created_at < ?", [nowSeconds - retention.nwcInfo]);
-  byAge += await run("kind NOT IN (1059, 13194) AND kind NOT BETWEEN 5000 AND 7000 AND created_at < ?", [nowSeconds - retention.other]);
+  for (const p of predicates.byAge)
+    byAge += await run2(p.cond, p.params);
   return { expired, byAge };
 }
 __name(pruneEvents, "pruneEvents");
+function deletionTargetIds(event) {
+  return [...new Set(event.tags.filter((t) => Array.isArray(t) && t[0] === "e" && typeof t[1] === "string").map((t) => t[1]))];
+}
+__name(deletionTargetIds, "deletionTargetIds");
+function indexableTags(event) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const tag of event.tags) {
+    if (!Array.isArray(tag) || typeof tag[0] !== "string" || tag[0].length === 0 || tag[0].length > 1)
+      continue;
+    const value = typeof tag[1] === "string" ? tag[1] : "";
+    const key = tag[0] + "\0" + value;
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    out.push({ name: tag[0], value });
+  }
+  return out;
+}
+__name(indexableTags, "indexableTags");
+
+// src/hot-store.ts
+var HOT_TAG_TABLE = "event_tags";
+var HYDRATED_KEY = "hydrated";
+var HOT_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, created_at INTEGER NOT NULL, kind INTEGER NOT NULL,
+    tags TEXT NOT NULL, content TEXT NOT NULL, sig TEXT NOT NULL, expires_at INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_kind_created_at ON events(kind, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_pubkey_kind ON events(pubkey, kind, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_events_expires_at ON events(expires_at) WHERE expires_at IS NOT NULL`,
+  `CREATE TABLE IF NOT EXISTS event_tags (
+    event_id TEXT NOT NULL, tag_name TEXT NOT NULL, tag_value TEXT NOT NULL,
+    PRIMARY KEY (event_id, tag_name, tag_value)) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS idx_event_tags_name_value ON event_tags(tag_name, tag_value, event_id)`,
+  `CREATE TABLE IF NOT EXISTS hot_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS archive_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, payload TEXT NOT NULL)`
+];
+function all(sql, query, ...params) {
+  return sql.exec(query, ...params).toArray();
+}
+__name(all, "all");
+function first(sql, query, ...params) {
+  return all(sql, query, ...params)[0] ?? null;
+}
+__name(first, "first");
+function run(sql, query, ...params) {
+  const cursor = sql.exec(query, ...params);
+  cursor.toArray();
+  return cursor.rowsWritten;
+}
+__name(run, "run");
+var _HotEventStore = class _HotEventStore {
+  constructor(storage) {
+    this.storage = storage;
+    this.schemaReady = false;
+  }
+  get sql() {
+    return this.storage.sql;
+  }
+  /** Create the hot-store schema once per DO lifetime. */
+  init() {
+    if (this.schemaReady)
+      return;
+    for (const stmt of HOT_SCHEMA)
+      this.sql.exec(stmt);
+    this.schemaReady = true;
+  }
+  isHydrated() {
+    this.init();
+    return first(this.sql, "SELECT value FROM hot_meta WHERE key = ?", HYDRATED_KEY)?.value === "1";
+  }
+  markHydrated() {
+    this.init();
+    run(this.sql, "INSERT OR REPLACE INTO hot_meta (key, value) VALUES (?, ?)", HYDRATED_KEY, "1");
+  }
+  countEvents() {
+    this.init();
+    return Number(first(this.sql, "SELECT COUNT(*) AS n FROM events")?.n ?? 0);
+  }
+  /** Copy non-expired D1 events into the empty (or partial) hot store, then mark hydrated. */
+  importSnapshot(events, tags) {
+    this.init();
+    this.storage.transactionSync(() => {
+      for (const row of events) {
+        run(
+          this.sql,
+          `INSERT OR IGNORE INTO events (id, pubkey, created_at, kind, tags, content, sig, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          row.id,
+          row.pubkey,
+          row.created_at,
+          row.kind,
+          row.tags,
+          row.content,
+          row.sig,
+          row.expires_at ?? null
+        );
+      }
+      const live = new Set(events.map((e) => e.id));
+      for (const tag of tags) {
+        if (!live.has(tag.event_id))
+          continue;
+        run(
+          this.sql,
+          "INSERT OR IGNORE INTO event_tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)",
+          tag.event_id,
+          tag.tag_name,
+          tag.tag_value
+        );
+      }
+      run(this.sql, "INSERT OR REPLACE INTO hot_meta (key, value) VALUES (?, ?)", HYDRATED_KEY, "1");
+    });
+  }
+  saveEvent(event) {
+    this.init();
+    try {
+      return this.storage.transactionSync(() => this.saveEventLocked(event));
+    } catch (error) {
+      console.error("hot saveEvent failed:", error);
+      return { success: false, message: `error: ${error?.message ?? error}` };
+    }
+  }
+  applyDeletion(event) {
+    this.init();
+    try {
+      return this.storage.transactionSync(() => {
+        const ids = deletionTargetIds(event);
+        let deleted = 0;
+        if (ids.length > 0) {
+          const ph = ids.map(() => "?").join(",");
+          const rows = all(this.sql, `SELECT id, pubkey, kind, tags FROM events WHERE id IN (${ph})`, ...ids);
+          const allowed = [];
+          for (const row of rows) {
+            if (!canDelete(row, event.pubkey)) {
+              return { success: false, message: `blocked: cannot delete event ${row.id}: not the author or recipient` };
+            }
+            allowed.push(row.id);
+          }
+          if (allowed.length > 0) {
+            this.deleteIds(allowed);
+            deleted = allowed.length;
+          }
+        }
+        const saved = this.saveEventLocked(event);
+        if (!saved.success)
+          return saved;
+        return { success: true, message: deleted > 0 ? `deleted ${deleted} event(s)` : "" };
+      });
+    } catch (error) {
+      console.error("hot applyDeletion failed:", error);
+      return { success: false, message: `error: ${error?.message ?? error}` };
+    }
+  }
+  queryEvents(filters, nowSeconds = Math.floor(Date.now() / 1e3)) {
+    this.init();
+    const batches = filters.map((f) => {
+      const q = buildQuery(f, nowSeconds, HOT_TAG_TABLE);
+      return all(this.sql, q.sql, ...q.params);
+    });
+    return { events: mergeQueryRows(batches), bookmark: null };
+  }
+  pruneEvents(retention, nowSeconds = Math.floor(Date.now() / 1e3)) {
+    this.init();
+    return this.storage.transactionSync(() => {
+      const predicates = prunePredicates(retention, nowSeconds);
+      const expired = this.deleteWhere(predicates.expired.cond, predicates.expired.params);
+      let byAge = 0;
+      for (const p of predicates.byAge)
+        byAge += this.deleteWhere(p.cond, p.params);
+      return { expired, byAge };
+    });
+  }
+  enqueue(op) {
+    this.init();
+    run(this.sql, "INSERT INTO archive_outbox (op, payload) VALUES (?, ?)", op.op, JSON.stringify(op));
+  }
+  peekOutbox() {
+    this.init();
+    return all(this.sql, "SELECT seq, payload FROM archive_outbox ORDER BY seq ASC").map((row) => ({
+      seq: row.seq,
+      op: JSON.parse(row.payload)
+    }));
+  }
+  ackOutbox(seq) {
+    run(this.sql, "DELETE FROM archive_outbox WHERE seq = ?", seq);
+  }
+  outboxSize() {
+    this.init();
+    return Number(first(this.sql, "SELECT COUNT(*) AS n FROM archive_outbox")?.n ?? 0);
+  }
+  saveEventLocked(event) {
+    if (first(this.sql, "SELECT 1 AS ok FROM events WHERE id = ? LIMIT 1", event.id)) {
+      return { success: false, message: "duplicate: event already exists" };
+    }
+    if (isReplaceableKind(event.kind)) {
+      const prev = first(
+        this.sql,
+        "SELECT id, created_at FROM events WHERE kind = ? AND pubkey = ? ORDER BY created_at DESC LIMIT 1",
+        event.kind,
+        event.pubkey
+      );
+      if (prev) {
+        if (event.created_at <= prev.created_at) {
+          return { success: false, message: "duplicate: a newer or equal replaceable event already exists" };
+        }
+        this.deleteIds([prev.id]);
+      }
+    }
+    const inserted = run(
+      this.sql,
+      `INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
+      event.id,
+      event.pubkey,
+      event.created_at,
+      event.kind,
+      JSON.stringify(event.tags),
+      event.content,
+      event.sig,
+      expirationOf(event.tags)
+    );
+    if (inserted === 0)
+      return { success: false, message: "duplicate: event already exists" };
+    for (const tag of indexableTags(event)) {
+      run(this.sql, "INSERT OR IGNORE INTO event_tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)", event.id, tag.name, tag.value);
+    }
+    return { success: true, message: "" };
+  }
+  deleteIds(ids) {
+    if (ids.length === 0)
+      return;
+    const ph = ids.map(() => "?").join(",");
+    run(this.sql, `DELETE FROM event_tags WHERE event_id IN (${ph})`, ...ids);
+    run(this.sql, `DELETE FROM events WHERE id IN (${ph})`, ...ids);
+  }
+  deleteWhere(cond, params) {
+    const ids = all(this.sql, `SELECT id FROM events WHERE ${cond}`, ...params).map((r) => r.id);
+    for (let i = 0; i < ids.length; i += 40)
+      this.deleteIds(ids.slice(i, i + 40));
+    return ids.length;
+  }
+};
+__name(_HotEventStore, "HotEventStore");
+var HotEventStore = _HotEventStore;
 
 // src/accounts.ts
 var ACCOUNT_COLS = "a.pubkey, a.balance_msats, a.cap_sats, a.expires_at, a.revoked, a.events_billed, a.updated_at";
@@ -2969,15 +3225,14 @@ async function resolveKeys(db, pubkeys) {
   const out = /* @__PURE__ */ new Map();
   if (pubkeys.length === 0)
     return out;
-  await ensureSchema(db);
   const ph = pubkeys.map(() => "?").join(",");
-  const rows = await db.prepare(
+  const rows = await withD1Schema(db, () => db.prepare(
     `SELECT k.key AS key, k.child AS child, ${ACCOUNT_COLS} FROM (
        SELECT pubkey AS key, pubkey AS patron, 0 AS child FROM relay_accounts WHERE pubkey IN (${ph})
        UNION ALL
        SELECT pubkey AS key, patron_pubkey AS patron, 1 AS child FROM registered_keys WHERE pubkey IN (${ph})
      ) k JOIN relay_accounts a ON a.pubkey = k.patron`
-  ).bind(...pubkeys, ...pubkeys).all();
+  ).bind(...pubkeys, ...pubkeys).all());
   for (const r of rows.results) {
     if (out.has(r.key) && !out.get(r.key).child)
       continue;
@@ -3137,9 +3392,14 @@ var _AdmissionControl = class _AdmissionControl {
     this.ipLimiter = new FixedWindowLimiter(config.inboundIpLimitPerMin, 6e4, now);
     this.recipientLimiter = new FixedWindowLimiter(config.inboundRecipientLimitPerMin, 6e4, now);
   }
-  /** Drop cached account state (after a flush or when a balance looks exhausted). */
+  /**
+   * Drop cached funded-account state after a flush. Unknown / unfunded pubkey
+   * misses stay cached for the TTL so a metering flush does not re-query D1.
+   */
   invalidate() {
-    this.cache.clear();
+    for (const [pk, hit] of this.cache)
+      if (hit.value !== null)
+        this.cache.delete(pk);
   }
   async resolve(pubkeys, fresh = false) {
     const t = this.now();
@@ -3308,6 +3568,7 @@ var COUNTERS_KEY = "metrics:counters";
 var EPHEMERAL_DEDUPE_MS = 5 * 6e4;
 var INTERNAL_METRICS_PATH = "/internal/metrics";
 var INTERNAL_FLUSH_PATH = "/internal/flush";
+var INTERNAL_PRUNE_PATH = "/internal/prune";
 var _RelayDO = class _RelayDO {
   constructor(state, env) {
     this.state = state;
@@ -3317,9 +3578,13 @@ var _RelayDO = class _RelayDO {
     this.metrics = new RelayMetrics();
     this.startedAt = null;
     this.countersLoaded = false;
+    this.hydrating = null;
+    this.archiving = null;
     this.config = resolveConfig(env);
     this.meter = new CreditMeter(state.storage, env.RELAY_DATABASE, this.config.msatsPerEvent, this.config.flushThreshold);
     this.admission = new AdmissionControl(env.RELAY_DATABASE, this.config, (p) => this.meter.pendingFor(p));
+    this.hot = new HotEventStore(state.storage);
+    this.hot.init();
     this.ready = state.blockConcurrencyWhile(async () => {
       await this.meter.load();
       this.startedAt = await state.storage.get(STARTED_KEY) ?? null;
@@ -3331,10 +3596,12 @@ var _RelayDO = class _RelayDO {
       if (counters)
         this.metrics.counters = counters;
       this.countersLoaded = true;
+      await this.hydrateHotStore();
+      await this.restoreSessions();
     });
   }
   // -----------------------------------------------------------------------
-  // HTTP entry: WebSocket upgrade, internal metrics/flush from the Worker
+  // HTTP entry: WebSocket upgrade, internal metrics/flush/prune from the Worker
   // -----------------------------------------------------------------------
   async fetch(request) {
     await this.ready;
@@ -3343,7 +3610,13 @@ var _RelayDO = class _RelayDO {
       return Response.json(await this.metricsSnapshot());
     if (url.pathname === INTERNAL_FLUSH_PATH) {
       await this.flushMeter();
+      await this.flushArchive();
       return Response.json({ flushed: true, pending: this.meter.snapshot() });
+    }
+    if (url.pathname === INTERNAL_PRUNE_PATH) {
+      const result = this.hot.pruneEvents(this.config.retentionSeconds);
+      this.deferArchive({ op: "prune", nowSeconds: Math.floor(Date.now() / 1e3) });
+      return Response.json(result);
     }
     if (request.headers.get("Upgrade") !== "websocket")
       return new Response("Expected Upgrade: websocket", { status: 426 });
@@ -3368,12 +3641,17 @@ var _RelayDO = class _RelayDO {
     await this.ensureAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
-  /** Periodic flush of batched usage to D1. */
+  /** Periodic flush of batched usage to D1, hot-store prune, and archive retry. */
   async alarm() {
     await this.ready;
     await this.flushMeter();
     await this.persistCounters();
-    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0) {
+    const pruned = this.hot.pruneEvents(this.config.retentionSeconds);
+    if (pruned.expired + pruned.byAge > 0) {
+      this.hot.enqueue({ op: "prune", nowSeconds: Math.floor(Date.now() / 1e3) });
+    }
+    await this.flushArchive();
+    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0) {
       await this.state.storage.setAlarm(Date.now() + this.config.flushIntervalMs);
     }
   }
@@ -3403,8 +3681,76 @@ var _RelayDO = class _RelayDO {
       accept_latency: this.metrics.latency(),
       events: { ...this.metrics.counters },
       pending_usage: this.meter.snapshot(),
-      msats_per_event: this.config.msatsPerEvent
+      msats_per_event: this.config.msatsPerEvent,
+      hot_events: this.hot.countEvents()
     };
+  }
+  // -----------------------------------------------------------------------
+  // Hot store hydration and D1 archive
+  // -----------------------------------------------------------------------
+  async hydrateHotStore() {
+    if (this.hot.isHydrated())
+      return;
+    if (this.hydrating)
+      return this.hydrating;
+    this.hydrating = (async () => {
+      try {
+        const now = Math.floor(Date.now() / 1e3);
+        const snapshot = await withD1Schema(this.env.RELAY_DATABASE, async () => {
+          const events = await this.env.RELAY_DATABASE.prepare(
+            `SELECT id, pubkey, created_at, kind, tags, content, sig, expires_at FROM events
+             WHERE expires_at IS NULL OR expires_at > ?`
+          ).bind(now).all();
+          const tags = await this.env.RELAY_DATABASE.prepare(
+            "SELECT event_id, tag_name, tag_value FROM tags"
+          ).all();
+          return { events: events.results ?? [], tags: tags.results ?? [] };
+        });
+        this.hot.importSnapshot(snapshot.events, snapshot.tags);
+      } catch (error) {
+        console.error("hot store hydration from D1 failed:", error);
+        throw error;
+      } finally {
+        this.hydrating = null;
+      }
+    })();
+    return this.hydrating;
+  }
+  defer(task) {
+    try {
+      this.state.waitUntil(task);
+    } catch {
+    }
+  }
+  deferArchive(op) {
+    this.hot.enqueue(op);
+    this.defer(this.flushArchive());
+  }
+  async flushArchive() {
+    if (this.archiving)
+      return this.archiving;
+    this.archiving = (async () => {
+      for (const item of this.hot.peekOutbox()) {
+        try {
+          if (item.op.op === "event") {
+            const event = item.op.event;
+            const result = await withD1Schema(this.env.RELAY_DATABASE, () => event.kind === DELETION_KIND ? applyDeletion(event, this.env) : saveEvent(event, this.env));
+            if (!result.success && !result.message.startsWith("duplicate:")) {
+              throw new Error(result.message);
+            }
+          } else {
+            await pruneEvents(this.env.RELAY_DATABASE, this.config.retentionSeconds, item.op.nowSeconds);
+          }
+          this.hot.ackOutbox(item.seq);
+        } catch (error) {
+          console.error("D1 archive failed; will retry:", error);
+          break;
+        }
+      }
+    })().finally(() => {
+      this.archiving = null;
+    });
+    return this.archiving;
   }
   // -----------------------------------------------------------------------
   // Hibernation handlers
@@ -3418,18 +3764,7 @@ var _RelayDO = class _RelayDO {
     }
     let session = this.sessions.get(attachment.sessionId);
     if (!session) {
-      session = {
-        id: attachment.sessionId,
-        webSocket: ws,
-        subscriptions: await this.loadSubscriptions(attachment.sessionId),
-        eventRateLimiter: new RateLimiter(perMs(EVENT_RATE_LIMIT.perMinute), EVENT_RATE_LIMIT.burst),
-        reqRateLimiter: new RateLimiter(perMs(REQ_RATE_LIMIT.perMinute), REQ_RATE_LIMIT.burst),
-        bookmark: attachment.bookmark,
-        host: attachment.host,
-        challenge: attachment.challenge ?? (this.config.authRequired ? randomChallenge() : void 0),
-        authenticatedPubkeys: new Set(attachment.authenticatedPubkeys ?? []),
-        ip: attachment.ip ?? "unknown"
-      };
+      session = await this.sessionFromAttachment(ws, attachment);
       this.sessions.set(session.id, session);
     }
     try {
@@ -3440,7 +3775,7 @@ var _RelayDO = class _RelayDO {
         return;
       }
       await this.handleMessage(session, parsed);
-      ws.serializeAttachment(this.attachmentOf(session));
+      await this.persistSession(session);
     } catch (error) {
       ws.send(JSON.stringify(["NOTICE", error instanceof SyntaxError ? "invalid: JSON format" : "error: failed to process message"]));
     }
@@ -3455,22 +3790,69 @@ var _RelayDO = class _RelayDO {
   async webSocketError(ws) {
     await this.webSocketClose(ws);
   }
-  attachmentOf(s) {
+  attachmentOf(s, extras = {}) {
     return {
       sessionId: s.id,
       bookmark: s.bookmark,
       host: s.host,
       challenge: s.challenge,
       authenticatedPubkeys: [...s.authenticatedPubkeys],
-      ip: s.ip
+      ip: s.ip,
+      ...extras
     };
+  }
+  subscriptionPayload(s) {
+    return Object.fromEntries(s.subscriptions);
+  }
+  subscriptionFingerprint(s) {
+    return JSON.stringify([...s.subscriptions.entries()]);
+  }
+  attachmentBytes(attachment) {
+    return new TextEncoder().encode(JSON.stringify(attachment)).length;
+  }
+  async persistSession(session) {
+    const fingerprint = this.subscriptionFingerprint(session);
+    const previous = session.webSocket.deserializeAttachment() ?? this.attachmentOf(session);
+    const subsChanged = previous.subscriptions ? JSON.stringify(Object.entries(previous.subscriptions)) !== fingerprint : fingerprint !== JSON.stringify([]);
+    const payload = this.subscriptionPayload(session);
+    const withSubs = this.attachmentOf(session, { subscriptions: payload, subsInStorage: false });
+    if (this.attachmentBytes(withSubs) <= WS_ATTACHMENT_LIMIT_BYTES) {
+      session.webSocket.serializeAttachment(withSubs);
+      if (previous.subsInStorage)
+        await this.state.storage.delete(`subs:${session.id}`);
+      return;
+    }
+    if (subsChanged || !previous.subsInStorage) {
+      await this.state.storage.put(`subs:${session.id}`, payload);
+    }
+    session.webSocket.serializeAttachment(this.attachmentOf(session, { subsInStorage: true }));
   }
   async loadSubscriptions(sessionId) {
     const stored = await this.state.storage.get(`subs:${sessionId}`);
     return new Map(Object.entries(stored ?? {}));
   }
-  async saveSubscriptions(s) {
-    await this.state.storage.put(`subs:${s.id}`, Object.fromEntries(s.subscriptions));
+  async sessionFromAttachment(ws, attachment) {
+    const subscriptions = attachment.subscriptions ? new Map(Object.entries(attachment.subscriptions)) : await this.loadSubscriptions(attachment.sessionId);
+    return {
+      id: attachment.sessionId,
+      webSocket: ws,
+      subscriptions,
+      eventRateLimiter: new RateLimiter(perMs(EVENT_RATE_LIMIT.perMinute), EVENT_RATE_LIMIT.burst),
+      reqRateLimiter: new RateLimiter(perMs(REQ_RATE_LIMIT.perMinute), REQ_RATE_LIMIT.burst),
+      bookmark: attachment.bookmark,
+      host: attachment.host,
+      challenge: attachment.challenge ?? (this.config.authRequired ? randomChallenge() : void 0),
+      authenticatedPubkeys: new Set(attachment.authenticatedPubkeys ?? []),
+      ip: attachment.ip ?? "unknown"
+    };
+  }
+  async restoreSessions() {
+    for (const ws of this.state.getWebSockets()) {
+      const attachment = ws.deserializeAttachment();
+      if (!attachment || this.sessions.has(attachment.sessionId))
+        continue;
+      this.sessions.set(attachment.sessionId, await this.sessionFromAttachment(ws, attachment));
+    }
   }
   // -----------------------------------------------------------------------
   // Nostr messages
@@ -3516,7 +3898,6 @@ var _RelayDO = class _RelayDO {
       if (this.config.authRequired && event.kind !== GIFT_WRAP_KIND && !session.authenticatedPubkeys.has(event.pubkey)) {
         return ok(event.id, false, "auth-required: authenticate as the event pubkey to publish");
       }
-      await ensureSchema(this.env.RELAY_DATABASE);
       const admission = await this.admission.admit(event, session.ip);
       if (!admission.ok)
         return ok(event.id, false, admission.message);
@@ -3529,12 +3910,12 @@ var _RelayDO = class _RelayDO {
         this.seenEphemeral.set(event.id, Date.now());
         message = "ephemeral: broadcast only";
       } else {
-        const result = event.kind === DELETION_KIND ? await applyDeletion(event, this.env) : await saveEvent(event, this.env);
+        await this.hydrateHotStore();
+        const result = event.kind === DELETION_KIND ? this.hot.applyDeletion(event) : this.hot.saveEvent(event);
         if (!result.success)
           return ok(event.id, false, result.message);
-        if (result.bookmark)
-          session.bookmark = result.bookmark;
         message = result.message;
+        this.deferArchive({ op: "event", event });
       }
       if (admission.bill) {
         const thresholdReached = await this.meter.record(admission.bill);
@@ -3548,8 +3929,8 @@ var _RelayDO = class _RelayDO {
       }
       this.metrics.counters.accepted++;
       this.metrics.recordLatency(performance.now() - started);
-      ok(event.id, true, message);
       await this.broadcast(event);
+      ok(event.id, true, message);
     } catch (error) {
       console.error("handleEvent failed:", error);
       ok(event?.id ?? "", false, `error: ${error?.message ?? error}`);
@@ -3597,14 +3978,14 @@ var _RelayDO = class _RelayDO {
       }
       f.limit = typeof f.limit === "number" && f.limit >= 0 ? Math.min(f.limit, MAX_QUERY_LIMIT) : MAX_QUERY_LIMIT;
     }
+    const before = this.subscriptionFingerprint(session);
     session.subscriptions.set(subId, filters);
-    await this.saveSubscriptions(session);
+    if (this.subscriptionFingerprint(session) !== before)
+      await this.persistSession(session);
     try {
-      await ensureSchema(this.env.RELAY_DATABASE);
+      await this.hydrateHotStore();
       const stored = filters.filter((f) => !Array.isArray(f.kinds) || f.kinds.some((k) => !isEphemeralKind(k)));
-      const result = stored.length > 0 ? await queryEvents(stored, session.bookmark, this.env) : { events: [], bookmark: null };
-      if (result.bookmark)
-        session.bookmark = result.bookmark;
+      const result = stored.length > 0 ? this.hot.queryEvents(stored) : { events: [], bookmark: null };
       for (const event of result.events) {
         if (this.deliverable(event, filters, session))
           session.webSocket.send(JSON.stringify(["EVENT", subId, event]));
@@ -3619,7 +4000,7 @@ var _RelayDO = class _RelayDO {
     if (typeof subId !== "string" || !session.subscriptions.delete(subId)) {
       return session.webSocket.send(JSON.stringify(["CLOSED", typeof subId === "string" ? subId : "", "subscription not found"]));
     }
-    await this.saveSubscriptions(session);
+    await this.persistSession(session);
     session.webSocket.send(JSON.stringify(["CLOSED", subId, ""]));
   }
   /** NIP-42 optional read auth (ENABLE_AUTH). */
@@ -3658,17 +4039,7 @@ var _RelayDO = class _RelayDO {
         continue;
       let session = this.sessions.get(attachment.sessionId);
       if (!session) {
-        session = {
-          id: attachment.sessionId,
-          webSocket: ws,
-          subscriptions: await this.loadSubscriptions(attachment.sessionId),
-          eventRateLimiter: new RateLimiter(perMs(EVENT_RATE_LIMIT.perMinute), EVENT_RATE_LIMIT.burst),
-          reqRateLimiter: new RateLimiter(perMs(REQ_RATE_LIMIT.perMinute), REQ_RATE_LIMIT.burst),
-          bookmark: attachment.bookmark,
-          host: attachment.host,
-          authenticatedPubkeys: new Set(attachment.authenticatedPubkeys ?? []),
-          ip: attachment.ip ?? "unknown"
-        };
+        session = await this.sessionFromAttachment(ws, attachment);
         this.sessions.set(session.id, session);
       }
       for (const [subId, filters] of session.subscriptions) {
@@ -3986,7 +4357,7 @@ async function dispatch(method, params, db, now, deps) {
           accounts: totals?.accounts ?? 0,
           events_billed_flushed: totals?.events_billed ?? 0,
           outstanding_balance_msats: totals?.balance_msats ?? 0,
-          stored_events: stored?.n ?? 0
+          stored_events: m.hot_events ?? stored?.n ?? 0
         }
       };
     }
@@ -3997,9 +4368,9 @@ async function dispatch(method, params, db, now, deps) {
 __name(dispatch, "dispatch");
 
 // src/relay-worker.ts
-var RELAY_DO_NAME = "performant-relay";
+var NIP11_CACHE_CONTROL = "public, max-age=300, s-maxage=300";
 function relayStub(env) {
-  return env.RELAY_DO.get(env.RELAY_DO.idFromName(RELAY_DO_NAME));
+  return env.RELAY_DO.get(env.RELAY_DO.idFromName(RELAY_DO_NAME), { locationHint: RELAY_DO_LOCATION_HINT });
 }
 __name(relayStub, "relayStub");
 async function relayMetrics(env) {
@@ -4030,8 +4401,41 @@ var LANDING = `PerformantRelay \u2014 wss://${RELAY_HOST}
 A Nostr protocol bus for machine-to-machine protocols. Not a social relay.
 Join or top up: ${CONSOLE_URL}
 `;
+function nip11CacheKey(request) {
+  const url = new URL(request.url);
+  return new Request(`${url.origin}/`, { method: "GET", headers: { Accept: "application/nostr+json" } });
+}
+__name(nip11CacheKey, "nip11CacheKey");
+function nip11Headers() {
+  return {
+    "Content-Type": "application/nostr+json",
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": NIP11_CACHE_CONTROL,
+    Vary: "Accept"
+  };
+}
+__name(nip11Headers, "nip11Headers");
+async function serveNip11(request, env, ctx) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const key = nip11CacheKey(request);
+  if (cache) {
+    const hit = await cache.match(key);
+    if (hit)
+      return hit;
+  }
+  const response = new Response(JSON.stringify(relayInfo(env)), { headers: nip11Headers() });
+  if (cache) {
+    const put = cache.put(key, response.clone());
+    if (ctx)
+      ctx.waitUntil(put);
+    else
+      await put;
+  }
+  return response;
+}
+__name(serveNip11, "serveNip11");
 var relay_worker_default = {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
       if (url.pathname !== "/")
@@ -4047,9 +4451,7 @@ var relay_worker_default = {
       if (request.method !== "GET")
         return new Response("Method not allowed", { status: 405 });
       if ((request.headers.get("Accept") || "").includes("application/nostr+json")) {
-        return new Response(JSON.stringify(relayInfo(env)), {
-          headers: { "Content-Type": "application/nostr+json", "Access-Control-Allow-Origin": "*" }
-        });
+        return await serveNip11(request, env, ctx);
       }
       return new Response(LANDING, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
     } catch (error) {
@@ -4064,6 +4466,11 @@ var relay_worker_default = {
       await relayStub(env).fetch(`https://relay-do${INTERNAL_FLUSH_PATH}`);
     } catch (error) {
       console.error("pre-prune flush failed:", error);
+    }
+    try {
+      await relayStub(env).fetch(`https://relay-do${INTERNAL_PRUNE_PATH}`);
+    } catch (error) {
+      console.error("hot-store prune failed:", error);
     }
     const result = await pruneEvents(env.RELAY_DATABASE, resolveConfig(env).retentionSeconds);
     console.log(`retention prune: ${result.expired} expired (NIP-40), ${result.byAge} past retention`);

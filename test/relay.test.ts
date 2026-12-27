@@ -323,7 +323,10 @@ describe('management API', () => {
     return {
       RELAY_DATABASE: db,
       OPERATOR_PUBKEY: operator.pk,
-      RELAY_DO: { idFromName: (n: string) => n, get: () => ({ fetch: (u: string) => relay.fetch(new Request(u)) }) },
+      RELAY_DO: {
+        idFromName: (n: string) => n,
+        get: (_id: string, _opts?: unknown) => ({ fetch: (u: string) => relay.fetch(new Request(u)) }),
+      },
     };
   }
 
@@ -380,6 +383,8 @@ describe('management API', () => {
     const env = envFor(db, relay);
     const info = await worker.fetch(new Request(url, { headers: { Accept: 'application/nostr+json' } }), env as any, {} as any);
     expect((await info.json() as any).name).toBe('PerformantRelay');
+    expect(info.headers.get('Cache-Control')).toBe('public, max-age=300, s-maxage=300');
+    expect(info.headers.get('Vary')).toBe('Accept');
     const nip05 = await worker.fetch(new Request(url + '.well-known/nostr.json?name=x'), env as any, {} as any);
     expect(nip05.status).toBe(404);
   });

@@ -1,18 +1,21 @@
 // PerformantRelay data plane: wss://performant.tollbooth-dpyc.org
 // Routes WebSocket clients to the single RelayDO, serves NIP-11, and hosts the
 // operator NIP-86 management API. No apex or NIP-05 duties.
-import { CONSOLE_URL, RELAY_HOST, RELAY_VERSION, resolveConfig } from './config';
-import { RelayDO, INTERNAL_FLUSH_PATH, INTERNAL_METRICS_PATH } from './durable-object';
+import {
+  CONSOLE_URL, RELAY_DO_LOCATION_HINT, RELAY_DO_NAME, RELAY_HOST, RELAY_VERSION, resolveConfig,
+} from './config';
+import { RelayDO, INTERNAL_FLUSH_PATH, INTERNAL_METRICS_PATH, INTERNAL_PRUNE_PATH } from './durable-object';
 import { handleManagement, isManagementRequest, managementPreflight } from './management';
 import { ensureSchema, pruneEvents } from './store';
 import type { Env } from './types';
 
 export { RelayDO };
+export { RELAY_DO_LOCATION_HINT, RELAY_DO_NAME };
 
-const RELAY_DO_NAME = 'performant-relay';
+const NIP11_CACHE_CONTROL = 'public, max-age=300, s-maxage=300';
 
-function relayStub(env: Env): DurableObjectStub {
-  return env.RELAY_DO.get(env.RELAY_DO.idFromName(RELAY_DO_NAME));
+export function relayStub(env: Env): DurableObjectStub {
+  return env.RELAY_DO.get(env.RELAY_DO.idFromName(RELAY_DO_NAME), { locationHint: RELAY_DO_LOCATION_HINT });
 }
 
 async function relayMetrics(env: Env): Promise<Record<string, any>> {
@@ -44,8 +47,38 @@ A Nostr protocol bus for machine-to-machine protocols. Not a social relay.
 Join or top up: ${CONSOLE_URL}
 `;
 
+function nip11CacheKey(request: Request): Request {
+  const url = new URL(request.url);
+  return new Request(`${url.origin}/`, { method: 'GET', headers: { Accept: 'application/nostr+json' } });
+}
+
+function nip11Headers(): HeadersInit {
+  return {
+    'Content-Type': 'application/nostr+json',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': NIP11_CACHE_CONTROL,
+    Vary: 'Accept',
+  };
+}
+
+async function serveNip11(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const key = nip11CacheKey(request);
+  if (cache) {
+    const hit = await cache.match(key);
+    if (hit) return hit;
+  }
+  const response = new Response(JSON.stringify(relayInfo(env)), { headers: nip11Headers() });
+  if (cache) {
+    const put = cache.put(key, response.clone());
+    if (ctx) ctx.waitUntil(put);
+    else await put;
+  }
+  return response;
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
       const url = new URL(request.url);
       if (url.pathname !== '/') return new Response('Not found', { status: 404 });
@@ -59,9 +92,7 @@ export default {
       }
       if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
       if ((request.headers.get('Accept') || '').includes('application/nostr+json')) {
-        return new Response(JSON.stringify(relayInfo(env)), {
-          headers: { 'Content-Type': 'application/nostr+json', 'Access-Control-Allow-Origin': '*' },
-        });
+        return await serveNip11(request, env, ctx);
       }
       return new Response(LANDING, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     } catch (error) {
@@ -77,6 +108,11 @@ export default {
       await relayStub(env).fetch(`https://relay-do${INTERNAL_FLUSH_PATH}`);
     } catch (error) {
       console.error('pre-prune flush failed:', error);
+    }
+    try {
+      await relayStub(env).fetch(`https://relay-do${INTERNAL_PRUNE_PATH}`);
+    } catch (error) {
+      console.error('hot-store prune failed:', error);
     }
     const result = await pruneEvents(env.RELAY_DATABASE, resolveConfig(env).retentionSeconds);
     console.log(`retention prune: ${result.expired} expired (NIP-40), ${result.byAge} past retention`);

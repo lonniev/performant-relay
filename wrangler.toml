@@ -2,7 +2,7 @@
 # Evolved from lonniev/tollbooth-relay (Nosflare, MIT). Not deployed yet.
 name = "performant-relay"
 account_id = "858dd671dd36a5d62ddb03c1f305c64c"
-compatibility_date = "2025-01-04"
+compatibility_date = "2026-04-01"
 main = "worker.js"
 
 # Only the relay host. The apex tollbooth-dpyc.org and NIP-05 stay with tollbooth-relay.

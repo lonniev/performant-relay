@@ -1,12 +1,15 @@
 // RelayDO: the single hibernatable Durable Object that terminates every WebSocket.
-// Idle hibernated sockets cost no duration; subscriptions are persisted so they survive hibernation.
+// Idle hibernated sockets cost no duration; subscriptions survive hibernation in the
+// WebSocket attachment when they fit, otherwise in DO storage.
 import {
   AUTH_TIMEOUT_MS, DELETION_KIND, EVENT_RATE_LIMIT, GIFT_WRAP_KIND, MAX_QUERY_LIMIT, MSG_KIND_NOT_ALLOWED,
-  REQ_RATE_LIMIT, expirationOf, isEphemeralKind, isProtocolKind, perMs, resolveConfig, type RelayConfig,
+  REQ_RATE_LIMIT, WS_ATTACHMENT_LIMIT_BYTES, expirationOf, isEphemeralKind, isProtocolKind, perMs,
+  resolveConfig, type RelayConfig,
 } from './config';
 import { verifyEventSignature } from './crypto';
 import { RateLimiter, type Env, type NostrEvent, type NostrFilter, type WebSocketSession } from './types';
-import { applyDeletion, ensureSchema, queryEvents, saveEvent } from './store';
+import { applyDeletion, pruneEvents, saveEvent, withD1Schema } from './store';
+import { HotEventStore } from './hot-store';
 import { AdmissionControl } from './admission';
 import { CreditMeter } from './metering';
 import { RelayMetrics } from './metrics';
@@ -18,6 +21,8 @@ interface SessionAttachment {
   authenticatedPubkeys?: string[];
   challenge?: string;
   ip?: string;
+  subscriptions?: Record<string, NostrFilter[]>;
+  subsInStorage?: boolean;
 }
 
 const STARTED_KEY = 'metrics:started_at';
@@ -26,6 +31,7 @@ const EPHEMERAL_DEDUPE_MS = 5 * 60_000;
 
 export const INTERNAL_METRICS_PATH = '/internal/metrics';
 export const INTERNAL_FLUSH_PATH = '/internal/flush';
+export const INTERNAL_PRUNE_PATH = '/internal/prune';
 
 export class RelayDO implements DurableObject {
   private sessions = new Map<string, WebSocketSession>();
@@ -34,14 +40,19 @@ export class RelayDO implements DurableObject {
   private readonly admission: AdmissionControl;
   private readonly meter: CreditMeter;
   private readonly metrics = new RelayMetrics();
+  private readonly hot: HotEventStore;
   private startedAt: number | null = null;
   private countersLoaded = false;
+  private hydrating: Promise<void> | null = null;
+  private archiving: Promise<void> | null = null;
   private ready: Promise<void>;
 
   constructor(private readonly state: DurableObjectState, private readonly env: Env) {
     this.config = resolveConfig(env);
     this.meter = new CreditMeter(state.storage, env.RELAY_DATABASE, this.config.msatsPerEvent, this.config.flushThreshold);
     this.admission = new AdmissionControl(env.RELAY_DATABASE, this.config, p => this.meter.pendingFor(p));
+    this.hot = new HotEventStore(state.storage);
+    this.hot.init();
     this.ready = state.blockConcurrencyWhile(async () => {
       await this.meter.load();
       this.startedAt = (await state.storage.get<number>(STARTED_KEY)) ?? null;
@@ -52,11 +63,13 @@ export class RelayDO implements DurableObject {
       const counters = await state.storage.get<RelayMetrics['counters']>(COUNTERS_KEY);
       if (counters) this.metrics.counters = counters;
       this.countersLoaded = true;
+      await this.hydrateHotStore();
+      await this.restoreSessions();
     });
   }
 
   // -----------------------------------------------------------------------
-  // HTTP entry: WebSocket upgrade, internal metrics/flush from the Worker
+  // HTTP entry: WebSocket upgrade, internal metrics/flush/prune from the Worker
   // -----------------------------------------------------------------------
 
   async fetch(request: Request): Promise<Response> {
@@ -65,7 +78,13 @@ export class RelayDO implements DurableObject {
     if (url.pathname === INTERNAL_METRICS_PATH) return Response.json(await this.metricsSnapshot());
     if (url.pathname === INTERNAL_FLUSH_PATH) {
       await this.flushMeter();
+      await this.flushArchive();
       return Response.json({ flushed: true, pending: this.meter.snapshot() });
+    }
+    if (url.pathname === INTERNAL_PRUNE_PATH) {
+      const result = this.hot.pruneEvents(this.config.retentionSeconds);
+      this.deferArchive({ op: 'prune', nowSeconds: Math.floor(Date.now() / 1000) });
+      return Response.json(result);
     }
     if (request.headers.get('Upgrade') !== 'websocket') return new Response('Expected Upgrade: websocket', { status: 426 });
 
@@ -90,12 +109,17 @@ export class RelayDO implements DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** Periodic flush of batched usage to D1. */
+  /** Periodic flush of batched usage to D1, hot-store prune, and archive retry. */
   async alarm(): Promise<void> {
     await this.ready;
     await this.flushMeter();
     await this.persistCounters();
-    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0) {
+    const pruned = this.hot.pruneEvents(this.config.retentionSeconds);
+    if (pruned.expired + pruned.byAge > 0) {
+      this.hot.enqueue({ op: 'prune', nowSeconds: Math.floor(Date.now() / 1000) });
+    }
+    await this.flushArchive();
+    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0) {
       await this.state.storage.setAlarm(Date.now() + this.config.flushIntervalMs);
     }
   }
@@ -129,7 +153,77 @@ export class RelayDO implements DurableObject {
       events: { ...this.metrics.counters },
       pending_usage: this.meter.snapshot(),
       msats_per_event: this.config.msatsPerEvent,
+      hot_events: this.hot.countEvents(),
     };
+  }
+
+  // -----------------------------------------------------------------------
+  // Hot store hydration and D1 archive
+  // -----------------------------------------------------------------------
+
+  private async hydrateHotStore(): Promise<void> {
+    if (this.hot.isHydrated()) return;
+    if (this.hydrating) return this.hydrating;
+    this.hydrating = (async () => {
+      try {
+        const now = Math.floor(Date.now() / 1000);
+        const snapshot = await withD1Schema(this.env.RELAY_DATABASE, async () => {
+          const events = await this.env.RELAY_DATABASE.prepare(
+            `SELECT id, pubkey, created_at, kind, tags, content, sig, expires_at FROM events
+             WHERE expires_at IS NULL OR expires_at > ?`,
+          ).bind(now).all<any>();
+          const tags = await this.env.RELAY_DATABASE.prepare(
+            'SELECT event_id, tag_name, tag_value FROM tags',
+          ).all<any>();
+          return { events: events.results ?? [], tags: tags.results ?? [] };
+        });
+        this.hot.importSnapshot(snapshot.events, snapshot.tags);
+      } catch (error) {
+        console.error('hot store hydration from D1 failed:', error);
+        throw error;
+      } finally {
+        this.hydrating = null;
+      }
+    })();
+    return this.hydrating;
+  }
+
+  private defer(task: Promise<void>): void {
+    try {
+      this.state.waitUntil(task);
+    } catch {
+      void task;
+    }
+  }
+
+  private deferArchive(op: { op: 'event'; event: NostrEvent } | { op: 'prune'; nowSeconds: number }): void {
+    this.hot.enqueue(op);
+    this.defer(this.flushArchive());
+  }
+
+  private async flushArchive(): Promise<void> {
+    if (this.archiving) return this.archiving;
+    this.archiving = (async () => {
+      for (const item of this.hot.peekOutbox()) {
+        try {
+          if (item.op.op === 'event') {
+            const event = item.op.event;
+            const result = await withD1Schema(this.env.RELAY_DATABASE, () =>
+              event.kind === DELETION_KIND ? applyDeletion(event, this.env) : saveEvent(event, this.env));
+            if (!result.success && !result.message.startsWith('duplicate:')) {
+              throw new Error(result.message);
+            }
+          } else {
+            await pruneEvents(this.env.RELAY_DATABASE, this.config.retentionSeconds, item.op.nowSeconds);
+          }
+          this.hot.ackOutbox(item.seq);
+        } catch (error) {
+          console.error('D1 archive failed; will retry:', error);
+          break;
+        }
+      }
+    })().finally(() => { this.archiving = null; });
+    return this.archiving;
   }
 
   // -----------------------------------------------------------------------
@@ -145,18 +239,7 @@ export class RelayDO implements DurableObject {
     }
     let session = this.sessions.get(attachment.sessionId);
     if (!session) {
-      session = {
-        id: attachment.sessionId,
-        webSocket: ws,
-        subscriptions: await this.loadSubscriptions(attachment.sessionId),
-        eventRateLimiter: new RateLimiter(perMs(EVENT_RATE_LIMIT.perMinute), EVENT_RATE_LIMIT.burst),
-        reqRateLimiter: new RateLimiter(perMs(REQ_RATE_LIMIT.perMinute), REQ_RATE_LIMIT.burst),
-        bookmark: attachment.bookmark,
-        host: attachment.host,
-        challenge: attachment.challenge ?? (this.config.authRequired ? randomChallenge() : undefined),
-        authenticatedPubkeys: new Set(attachment.authenticatedPubkeys ?? []),
-        ip: attachment.ip ?? 'unknown',
-      };
+      session = await this.sessionFromAttachment(ws, attachment);
       this.sessions.set(session.id, session);
     }
     try {
@@ -167,7 +250,7 @@ export class RelayDO implements DurableObject {
         return;
       }
       await this.handleMessage(session, parsed);
-      ws.serializeAttachment(this.attachmentOf(session));
+      await this.persistSession(session);
     } catch (error) {
       ws.send(JSON.stringify(['NOTICE', error instanceof SyntaxError ? 'invalid: JSON format' : 'error: failed to process message']));
     }
@@ -184,11 +267,42 @@ export class RelayDO implements DurableObject {
     await this.webSocketClose(ws);
   }
 
-  private attachmentOf(s: WebSocketSession): SessionAttachment {
+  private attachmentOf(s: WebSocketSession, extras: Partial<SessionAttachment> = {}): SessionAttachment {
     return {
       sessionId: s.id, bookmark: s.bookmark, host: s.host, challenge: s.challenge,
-      authenticatedPubkeys: [...s.authenticatedPubkeys], ip: s.ip,
+      authenticatedPubkeys: [...s.authenticatedPubkeys], ip: s.ip, ...extras,
     };
+  }
+
+  private subscriptionPayload(s: WebSocketSession): Record<string, NostrFilter[]> {
+    return Object.fromEntries(s.subscriptions);
+  }
+
+  private subscriptionFingerprint(s: WebSocketSession): string {
+    return JSON.stringify([...s.subscriptions.entries()]);
+  }
+
+  private attachmentBytes(attachment: SessionAttachment): number {
+    return new TextEncoder().encode(JSON.stringify(attachment)).length;
+  }
+
+  private async persistSession(session: WebSocketSession): Promise<void> {
+    const fingerprint = this.subscriptionFingerprint(session);
+    const previous = (session.webSocket.deserializeAttachment() as SessionAttachment | null) ?? this.attachmentOf(session);
+    const subsChanged = previous.subscriptions
+      ? JSON.stringify(Object.entries(previous.subscriptions)) !== fingerprint
+      : fingerprint !== JSON.stringify([]);
+    const payload = this.subscriptionPayload(session);
+    const withSubs = this.attachmentOf(session, { subscriptions: payload, subsInStorage: false });
+    if (this.attachmentBytes(withSubs) <= WS_ATTACHMENT_LIMIT_BYTES) {
+      session.webSocket.serializeAttachment(withSubs);
+      if (previous.subsInStorage) await this.state.storage.delete(`subs:${session.id}`);
+      return;
+    }
+    if (subsChanged || !previous.subsInStorage) {
+      await this.state.storage.put(`subs:${session.id}`, payload);
+    }
+    session.webSocket.serializeAttachment(this.attachmentOf(session, { subsInStorage: true }));
   }
 
   private async loadSubscriptions(sessionId: string): Promise<Map<string, NostrFilter[]>> {
@@ -196,8 +310,30 @@ export class RelayDO implements DurableObject {
     return new Map(Object.entries(stored ?? {}));
   }
 
-  private async saveSubscriptions(s: WebSocketSession): Promise<void> {
-    await this.state.storage.put(`subs:${s.id}`, Object.fromEntries(s.subscriptions));
+  private async sessionFromAttachment(ws: WebSocket, attachment: SessionAttachment): Promise<WebSocketSession> {
+    const subscriptions = attachment.subscriptions
+      ? new Map(Object.entries(attachment.subscriptions))
+      : await this.loadSubscriptions(attachment.sessionId);
+    return {
+      id: attachment.sessionId,
+      webSocket: ws,
+      subscriptions,
+      eventRateLimiter: new RateLimiter(perMs(EVENT_RATE_LIMIT.perMinute), EVENT_RATE_LIMIT.burst),
+      reqRateLimiter: new RateLimiter(perMs(REQ_RATE_LIMIT.perMinute), REQ_RATE_LIMIT.burst),
+      bookmark: attachment.bookmark,
+      host: attachment.host,
+      challenge: attachment.challenge ?? (this.config.authRequired ? randomChallenge() : undefined),
+      authenticatedPubkeys: new Set(attachment.authenticatedPubkeys ?? []),
+      ip: attachment.ip ?? 'unknown',
+    };
+  }
+
+  private async restoreSessions(): Promise<void> {
+    for (const ws of this.state.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as SessionAttachment | null;
+      if (!attachment || this.sessions.has(attachment.sessionId)) continue;
+      this.sessions.set(attachment.sessionId, await this.sessionFromAttachment(ws, attachment));
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -239,7 +375,6 @@ export class RelayDO implements DurableObject {
         return ok(event.id, false, 'auth-required: authenticate as the event pubkey to publish');
       }
 
-      await ensureSchema(this.env.RELAY_DATABASE);
       const admission = await this.admission.admit(event, session.ip);
       if (!admission.ok) return ok(event.id, false, admission.message);
 
@@ -251,12 +386,13 @@ export class RelayDO implements DurableObject {
         this.seenEphemeral.set(event.id, Date.now());
         message = 'ephemeral: broadcast only';
       } else {
+        await this.hydrateHotStore();
         const result = event.kind === DELETION_KIND
-          ? await applyDeletion(event, this.env)
-          : await saveEvent(event, this.env);
+          ? this.hot.applyDeletion(event)
+          : this.hot.saveEvent(event);
         if (!result.success) return ok(event.id, false, result.message);
-        if (result.bookmark) session.bookmark = result.bookmark;
         message = result.message;
+        this.deferArchive({ op: 'event', event });
       }
 
       if (admission.bill) {
@@ -269,8 +405,8 @@ export class RelayDO implements DurableObject {
       }
       this.metrics.counters.accepted++;
       this.metrics.recordLatency(performance.now() - started);
-      ok(event.id, true, message);
       await this.broadcast(event);
+      ok(event.id, true, message);
     } catch (error: any) {
       console.error('handleEvent failed:', error);
       ok(event?.id ?? '', false, `error: ${error?.message ?? error}`);
@@ -308,13 +444,13 @@ export class RelayDO implements DurableObject {
       f.limit = typeof f.limit === 'number' && f.limit >= 0 ? Math.min(f.limit, MAX_QUERY_LIMIT) : MAX_QUERY_LIMIT;
     }
 
+    const before = this.subscriptionFingerprint(session);
     session.subscriptions.set(subId, filters);
-    await this.saveSubscriptions(session);
+    if (this.subscriptionFingerprint(session) !== before) await this.persistSession(session);
     try {
-      await ensureSchema(this.env.RELAY_DATABASE);
+      await this.hydrateHotStore();
       const stored = filters.filter(f => !Array.isArray(f.kinds) || f.kinds.some((k: number) => !isEphemeralKind(k)));
-      const result = stored.length > 0 ? await queryEvents(stored, session.bookmark, this.env) : { events: [], bookmark: null };
-      if (result.bookmark) session.bookmark = result.bookmark;
+      const result = stored.length > 0 ? this.hot.queryEvents(stored) : { events: [], bookmark: null };
       for (const event of result.events) {
         if (this.deliverable(event, filters, session)) session.webSocket.send(JSON.stringify(['EVENT', subId, event]));
       }
@@ -329,7 +465,7 @@ export class RelayDO implements DurableObject {
     if (typeof subId !== 'string' || !session.subscriptions.delete(subId)) {
       return session.webSocket.send(JSON.stringify(['CLOSED', typeof subId === 'string' ? subId : '', 'subscription not found']));
     }
-    await this.saveSubscriptions(session);
+    await this.persistSession(session);
     session.webSocket.send(JSON.stringify(['CLOSED', subId, '']));
   }
 
@@ -363,15 +499,7 @@ export class RelayDO implements DurableObject {
       if (!attachment) continue;
       let session = this.sessions.get(attachment.sessionId);
       if (!session) {
-        session = {
-          id: attachment.sessionId, webSocket: ws,
-          subscriptions: await this.loadSubscriptions(attachment.sessionId),
-          eventRateLimiter: new RateLimiter(perMs(EVENT_RATE_LIMIT.perMinute), EVENT_RATE_LIMIT.burst),
-          reqRateLimiter: new RateLimiter(perMs(REQ_RATE_LIMIT.perMinute), REQ_RATE_LIMIT.burst),
-          bookmark: attachment.bookmark, host: attachment.host,
-          authenticatedPubkeys: new Set(attachment.authenticatedPubkeys ?? []),
-          ip: attachment.ip ?? 'unknown',
-        };
+        session = await this.sessionFromAttachment(ws, attachment);
         this.sessions.set(session.id, session);
       }
       for (const [subId, filters] of session.subscriptions) {

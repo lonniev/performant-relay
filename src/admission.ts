@@ -33,9 +33,12 @@ export class AdmissionControl {
     this.recipientLimiter = new FixedWindowLimiter(config.inboundRecipientLimitPerMin, 60_000, now);
   }
 
-  /** Drop cached account state (after a flush or when a balance looks exhausted). */
+  /**
+   * Drop cached funded-account state after a flush. Unknown / unfunded pubkey
+   * misses stay cached for the TTL so a metering flush does not re-query D1.
+   */
   invalidate(): void {
-    this.cache.clear();
+    for (const [pk, hit] of this.cache) if (hit.value !== null) this.cache.delete(pk);
   }
 
   private async resolve(pubkeys: string[], fresh = false): Promise<Map<string, ResolvedKey | null>> {

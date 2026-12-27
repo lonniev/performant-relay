@@ -41,15 +41,35 @@ export function ensureSchema(db: D1Like): Promise<void> {
   return ready;
 }
 
+/** True when D1 rejected a statement because migrations have not created the table yet. */
+export function isMissingRelationError(error: unknown): boolean {
+  const message = String((error as { message?: unknown })?.message ?? error);
+  return /no such table/i.test(message);
+}
+
+/**
+ * Run a D1 operation assuming migrations are already applied. Create the schema
+ * only when SQLite reports a missing table, then retry once.
+ */
+export async function withD1Schema<T>(db: D1Like, op: () => Promise<T>): Promise<T> {
+  try {
+    return await op();
+  } catch (error) {
+    if (!isMissingRelationError(error)) throw error;
+    await ensureSchema(db);
+    return await op();
+  }
+}
+
 export interface StoreResult {
   success: boolean;
   message: string;
   bookmark?: string;
 }
 
-const EVENT_COLS = 'e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig';
+export const EVENT_COLS = 'e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig';
 
-function rowToEvent(row: any): NostrEvent {
+export function rowToEvent(row: any): NostrEvent {
   return {
     id: row.id, pubkey: row.pubkey, created_at: row.created_at, kind: row.kind,
     tags: JSON.parse(row.tags), content: row.content, sig: row.sig,
@@ -91,19 +111,14 @@ export async function saveEvent(event: NostrEvent, env: Env): Promise<StoreResul
          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
       ).bind(event.id, event.pubkey, event.created_at, event.kind, JSON.stringify(event.tags), event.content, event.sig, expirationOf(event.tags)),
     ];
-    const seen = new Set<string>();
-    for (const tag of event.tags) {
-      if (!Array.isArray(tag) || typeof tag[0] !== 'string' || tag[0].length === 0 || tag[0].length > 1) continue;
-      const value = typeof tag[1] === 'string' ? tag[1] : '';
-      const key = tag[0] + '\u0000' + value;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      stmts.push(session.prepare('INSERT OR IGNORE INTO tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)').bind(event.id, tag[0], value));
+    for (const tag of indexableTags(event)) {
+      stmts.push(session.prepare('INSERT OR IGNORE INTO tags (event_id, tag_name, tag_value) VALUES (?, ?, ?)').bind(event.id, tag.name, tag.value));
     }
     const results = await session.batch(stmts);
     if ((results[0]?.meta?.changes ?? 1) === 0) return { success: false, message: 'duplicate: event already exists' };
     return { success: true, message: '', bookmark: session.getBookmark() ?? undefined };
   } catch (error: any) {
+    if (isMissingRelationError(error)) throw error;
     console.error('saveEvent failed:', error);
     return { success: false, message: `error: ${error?.message ?? error}` };
   }
@@ -113,7 +128,7 @@ export async function saveEvent(event: NostrEvent, env: Env): Promise<StoreResul
  * NIP-09: the author may delete its events. NIP-59: the p-tagged recipient of a gift wrap
  * may delete it too.
  */
-function canDelete(target: { pubkey: string; kind: number; tags: string }, deleter: string): boolean {
+export function canDelete(target: { pubkey: string; kind: number; tags: string }, deleter: string): boolean {
   if (target.pubkey === deleter) return true;
   if (target.kind !== GIFT_WRAP_KIND) return false;
   try {
@@ -126,7 +141,7 @@ function canDelete(target: { pubkey: string; kind: number; tags: string }, delet
 
 /** Apply a kind-5 deletion, then store the deletion event itself. */
 export async function applyDeletion(event: NostrEvent, env: Env): Promise<StoreResult> {
-  const ids = [...new Set(event.tags.filter(t => Array.isArray(t) && t[0] === 'e' && typeof t[1] === 'string').map(t => t[1]))];
+  const ids = deletionTargetIds(event);
   const session = env.RELAY_DATABASE.withSession('first-primary');
   let deleted = 0;
   if (ids.length > 0) {
@@ -156,8 +171,8 @@ export async function applyDeletion(event: NostrEvent, env: Env): Promise<StoreR
 
 const STANDARD_KEYS = new Set(['ids', 'authors', 'kinds', 'since', 'until', 'limit']);
 
-/** Build one SELECT for a filter. Tag filters use EXISTS on the tags table. */
-function buildQuery(filter: NostrFilter, nowSeconds: number): { sql: string; params: unknown[] } {
+/** Build one SELECT for a filter. Tag filters use EXISTS on the given tag table. */
+export function buildQuery(filter: NostrFilter, nowSeconds: number, tagTable = 'tags'): { sql: string; params: unknown[] } {
   const where: string[] = ['(e.expires_at IS NULL OR e.expires_at > ?)'];
   const params: unknown[] = [nowSeconds];
   const inClause = (col: string, values: unknown[]) => {
@@ -172,7 +187,7 @@ function buildQuery(filter: NostrFilter, nowSeconds: number): { sql: string; par
   for (const [key, values] of Object.entries(filter)) {
     if (STANDARD_KEYS.has(key) || !key.startsWith('#') || key.length !== 2 || !Array.isArray(values)) continue;
     if (values.length === 0) { where.push('0'); continue; }
-    where.push(`EXISTS (SELECT 1 FROM tags t WHERE t.event_id = e.id AND t.tag_name = ? AND t.tag_value IN (${values.map(() => '?').join(',')}))`);
+    where.push(`EXISTS (SELECT 1 FROM ${tagTable} t WHERE t.event_id = e.id AND t.tag_name = ? AND t.tag_value IN (${values.map(() => '?').join(',')}))`);
     params.push(key[1], ...values);
   }
   const limit = Math.max(0, Math.min(filter.limit ?? 500, 500));
@@ -183,20 +198,26 @@ function buildQuery(filter: NostrFilter, nowSeconds: number): { sql: string; par
   };
 }
 
+/** Collect unique stored events for a filter set, newest first. */
+export function mergeQueryRows(rows: Iterable<any>[]): NostrEvent[] {
+  const found = new Map<string, NostrEvent>();
+  for (const list of rows) for (const row of list) found.set(row.id, rowToEvent(row));
+  return [...found.values()].sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
+}
+
 export async function queryEvents(filters: NostrFilter[], bookmark: string, env: Env, nowSeconds = Math.floor(Date.now() / 1000)): Promise<QueryResult> {
   try {
     const session = env.RELAY_DATABASE.withSession(bookmark || 'first-unconstrained');
-    const found = new Map<string, NostrEvent>();
+    const batches: any[][] = [];
     if (filters.length > 0) {
       const stmts = filters.map(f => {
         const q = buildQuery(f, nowSeconds);
         return session.prepare(q.sql).bind(...q.params);
       });
       const results = await session.batch(stmts);
-      for (const r of results) for (const row of (r.results ?? []) as any[]) found.set(row.id, rowToEvent(row));
+      for (const r of results) batches.push((r.results ?? []) as any[]);
     }
-    const events = [...found.values()].sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
-    return { events, bookmark: session.getBookmark() ?? null };
+    return { events: mergeQueryRows(batches), bookmark: session.getBookmark() ?? null };
   } catch (error: any) {
     console.error('queryEvents failed:', error);
     throw error;
@@ -219,6 +240,22 @@ export interface PruneResult {
   byAge: number;
 }
 
+/** Shared NIP-40 + per-kind age predicates used by D1 and the DO hot store. */
+export function prunePredicates(retention: RetentionSeconds, nowSeconds: number): {
+  expired: { cond: string; params: unknown[] };
+  byAge: { cond: string; params: unknown[] }[];
+} {
+  return {
+    expired: { cond: 'expires_at IS NOT NULL AND expires_at <= ?', params: [nowSeconds] },
+    byAge: [
+      { cond: 'kind = ? AND created_at < ?', params: [GIFT_WRAP_KIND, nowSeconds - retention.giftWrap] },
+      { cond: 'kind BETWEEN 5000 AND 7000 AND created_at < ?', params: [nowSeconds - retention.dvm] },
+      { cond: 'kind = 13194 AND created_at < ?', params: [nowSeconds - retention.nwcInfo] },
+      { cond: 'kind NOT IN (1059, 13194) AND kind NOT BETWEEN 5000 AND 7000 AND created_at < ?', params: [nowSeconds - retention.other] },
+    ],
+  };
+}
+
 /**
  * Delete stored events past their NIP-40 expiration, then events older than their
  * kind's retention. Age is measured from created_at.
@@ -232,11 +269,29 @@ export async function pruneEvents(db: D1Like, retention: RetentionSeconds, nowSe
     }
     return ids.length;
   };
-  const expired = await run('expires_at IS NOT NULL AND expires_at <= ?', [nowSeconds]);
+  const predicates = prunePredicates(retention, nowSeconds);
+  const expired = await run(predicates.expired.cond, predicates.expired.params);
   let byAge = 0;
-  byAge += await run('kind = ? AND created_at < ?', [GIFT_WRAP_KIND, nowSeconds - retention.giftWrap]);
-  byAge += await run('kind BETWEEN 5000 AND 7000 AND created_at < ?', [nowSeconds - retention.dvm]);
-  byAge += await run('kind = 13194 AND created_at < ?', [nowSeconds - retention.nwcInfo]);
-  byAge += await run('kind NOT IN (1059, 13194) AND kind NOT BETWEEN 5000 AND 7000 AND created_at < ?', [nowSeconds - retention.other]);
+  for (const p of predicates.byAge) byAge += await run(p.cond, p.params);
   return { expired, byAge };
+}
+
+/** Distinct e-tag ids from a kind-5 deletion event. */
+export function deletionTargetIds(event: NostrEvent): string[] {
+  return [...new Set(event.tags.filter(t => Array.isArray(t) && t[0] === 'e' && typeof t[1] === 'string').map(t => t[1]))];
+}
+
+/** Single-letter tags stored in the tag index. */
+export function indexableTags(event: NostrEvent): { name: string; value: string }[] {
+  const seen = new Set<string>();
+  const out: { name: string; value: string }[] = [];
+  for (const tag of event.tags) {
+    if (!Array.isArray(tag) || typeof tag[0] !== 'string' || tag[0].length === 0 || tag[0].length > 1) continue;
+    const value = typeof tag[1] === 'string' ? tag[1] : '';
+    const key = tag[0] + '\u0000' + value;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name: tag[0], value });
+  }
+  return out;
 }

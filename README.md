@@ -13,9 +13,12 @@ Nosflare, MIT). Unlike that relay, this Worker has no apex `tollbooth-dpyc.org` 
 ## Architecture
 
 - One Cloudflare Worker routes every WebSocket to a **single** hibernatable Durable Object,
-  `RelayDO`. Idle sockets cost no duration.
-- D1 holds stored events plus `relay_accounts`, `registered_keys`, and `credit_grants`
-  (`migrations/0001_performant_relay.sql`).
+  `RelayDO` (`relay-enam-v2`, `locationHint: "enam"`). Idle sockets cost no duration.
+- `RelayDO` SQLite is the hot event store for `EVENT` writes and `REQ` reads. D1 remains the
+  archive for stored events plus `relay_accounts`, `registered_keys`, and `credit_grants`
+  (`migrations/0001_performant_relay.sql`). After a cold start the DO hydrates non-expired D1
+  events once; later `REQ`s stay local. D1 mirroring, kind-5 deletes, and retention pruning
+  run asynchronously so they do not sit on the publish or subscribe path.
 - No MCP call is on the hot path. The control plane changes accounts only through the management API.
 
 ## Protocol kinds
@@ -24,8 +27,8 @@ Only these kinds are accepted (`PROTOCOL_KINDS` in `src/config.ts`): `5`, `1059`
 `23194`, `23195`, `24133`, `5000–5999`, `6000–6999`, `7000`. Any other kind gets
 `OK false "blocked: kind not allowed on performant protocol relay"`.
 
-Ephemeral kinds (`20000–29999`: `23194`, `23195`, `24133`) are fanned out live and never written to D1.
-`13194` is replaceable: only the newest per pubkey is kept.
+Ephemeral kinds (`20000–29999`: `23194`, `23195`, `24133`) are fanned out live and never written to
+the hot store or D1. `13194` is replaceable: only the newest per pubkey is kept.
 
 ## Admission and billing
 
@@ -70,7 +73,8 @@ signed by `OPERATOR_PUBKEY`. No new shared secret is needed.
 ## Reads
 
 Gift-wrap subscriptions and deliveries require a `#p` filter naming the recipient. Optional NIP-42
-read auth is off by default (`ENABLE_AUTH`).
+read auth is off by default (`ENABLE_AUTH`). Stored events are read from `RelayDO` SQLite; NIP-11
+HTTP responses are edge-cached for 300 seconds.
 
 ## Development
 
@@ -87,7 +91,8 @@ npm run deploy:dry-run
 - `src/config.ts`: kind allowlist, messages, limits, runtime config
 - `src/types.ts`: protocol types and the fixed `RateLimiter`
 - `src/admission.ts`, `src/accounts.ts`, `src/metering.ts`: admission, accounts, batched metering
-- `src/store.ts`: D1 schema, event storage, queries, deletion, pruning
+- `src/store.ts`: D1 schema, event archive, queries, deletion, pruning
+- `src/hot-store.ts`: `RelayDO` SQLite hot store, hydration snapshot, archive outbox
 - `src/durable-object.ts`: `RelayDO`
 - `src/management.ts`, `src/nip98.ts`: operator management API
 - `src/relay-worker.ts`: HTTP routing, NIP-11, daily cron
