@@ -5,9 +5,30 @@ var __name = (target, value) => __defProp(target, "name", { value, configurable:
 var RELAY_VERSION = "0.1.0";
 var RELAY_HOST = "performant.tollbooth-dpyc.org";
 var CONSOLE_URL = "https://performantrelay.tollbooth-dpyc.com";
-var RELAY_DO_NAME = "relay-enam-v2";
-var RELAY_DO_LOCATION_HINT = "enam";
 var WS_ATTACHMENT_LIMIT_BYTES = 16384;
+var RELAY_REGIONS = {
+  enam: { name: "relay-enam", locationHint: "enam" },
+  wnam: { name: "relay-wnam", locationHint: "wnam" },
+  weur: { name: "relay-weur", locationHint: "weur" },
+  apac: { name: "relay-apac", locationHint: "apac" }
+};
+var REGION_ROUTES = [
+  { continent: "NA", maxLon: -100, region: "wnam" },
+  // Rockies and west
+  { continent: "NA", region: "enam" },
+  // Central, East (NYC/Ashburn), Caribbean
+  { continent: "SA", region: "enam" },
+  { continent: "EU", region: "weur" },
+  { continent: "AF", region: "weur" },
+  { continent: "AS", maxLon: 60, region: "weur" },
+  // Middle East, Caucasus
+  { continent: "AS", region: "apac" },
+  { continent: "OC", region: "apac" }
+];
+var DEFAULT_RELAY_REGION = "enam";
+var RELAY_REGION_HEADER = "X-Relay-Region";
+var PEER_BATCH_LIMIT = 100;
+var EPHEMERAL_FORWARD_TTL_MS = 3e4;
 var DELETION_KIND = 5;
 var GIFT_WRAP_KIND = 1059;
 var PROTOCOL_KINDS = [
@@ -122,10 +143,10 @@ function pTags(tags) {
 }
 __name(pTags, "pTags");
 
-// node_modules/@noble/hashes/esm/crypto.js
+// ../performant-relay/node_modules/@noble/hashes/esm/crypto.js
 var crypto2 = typeof globalThis === "object" && "crypto" in globalThis ? globalThis.crypto : void 0;
 
-// node_modules/@noble/hashes/esm/utils.js
+// ../performant-relay/node_modules/@noble/hashes/esm/utils.js
 function isBytes(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
 }
@@ -280,7 +301,7 @@ function randomBytes(bytesLength = 32) {
 }
 __name(randomBytes, "randomBytes");
 
-// node_modules/@noble/hashes/esm/_md.js
+// ../performant-relay/node_modules/@noble/hashes/esm/_md.js
 function setBigUint64(view, byteOffset, value, isLE) {
   if (typeof view.setBigUint64 === "function")
     return view.setBigUint64(byteOffset, value, isLE);
@@ -405,7 +426,7 @@ var SHA256_IV = /* @__PURE__ */ Uint32Array.from([
   1541459225
 ]);
 
-// node_modules/@noble/hashes/esm/sha2.js
+// ../performant-relay/node_modules/@noble/hashes/esm/sha2.js
 var SHA256_K = /* @__PURE__ */ Uint32Array.from([
   1116352408,
   1899447441,
@@ -547,7 +568,7 @@ __name(_SHA256, "SHA256");
 var SHA256 = _SHA256;
 var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
 
-// node_modules/@noble/hashes/esm/hmac.js
+// ../performant-relay/node_modules/@noble/hashes/esm/hmac.js
 var _HMAC = class _HMAC extends Hash {
   constructor(hash, _key) {
     super();
@@ -617,7 +638,7 @@ var HMAC = _HMAC;
 var hmac = /* @__PURE__ */ __name((hash, key, message) => new HMAC(hash, key).update(message).digest(), "hmac");
 hmac.create = (hash, key) => new HMAC(hash, key);
 
-// node_modules/@noble/curves/esm/utils.js
+// ../performant-relay/node_modules/@noble/curves/esm/utils.js
 var _0n = /* @__PURE__ */ BigInt(0);
 var _1n = /* @__PURE__ */ BigInt(1);
 function _abool2(value, title = "") {
@@ -786,7 +807,7 @@ function memoized(fn) {
 }
 __name(memoized, "memoized");
 
-// node_modules/@noble/curves/esm/abstract/modular.js
+// ../performant-relay/node_modules/@noble/curves/esm/abstract/modular.js
 var _0n2 = BigInt(0);
 var _1n2 = BigInt(1);
 var _2n = /* @__PURE__ */ BigInt(2);
@@ -1149,7 +1170,7 @@ function mapHashToField(key, fieldOrder, isLE = false) {
 }
 __name(mapHashToField, "mapHashToField");
 
-// node_modules/@noble/curves/esm/abstract/curve.js
+// ../performant-relay/node_modules/@noble/curves/esm/abstract/curve.js
 var _0n3 = BigInt(0);
 var _1n3 = BigInt(1);
 function negateCt(condition, item) {
@@ -1442,7 +1463,7 @@ function _createCurveFields(type, CURVE, curveOpts = {}, FpFnLE) {
 }
 __name(_createCurveFields, "_createCurveFields");
 
-// node_modules/@noble/curves/esm/abstract/weierstrass.js
+// ../performant-relay/node_modules/@noble/curves/esm/abstract/weierstrass.js
 var divNearest = /* @__PURE__ */ __name((num3, den) => (num3 + (num3 >= 0 ? den : -den) / _2n2) / den, "divNearest");
 function _splitEndoScalar(k, basis, n) {
   const [[a1, b1], [a2, b2]] = basis;
@@ -2502,14 +2523,14 @@ function weierstrass(c) {
 }
 __name(weierstrass, "weierstrass");
 
-// node_modules/@noble/curves/esm/_shortw_utils.js
+// ../performant-relay/node_modules/@noble/curves/esm/_shortw_utils.js
 function createCurve(curveDef, defHash) {
   const create = /* @__PURE__ */ __name((hash) => weierstrass({ ...curveDef, hash }), "create");
   return { ...create(defHash), create };
 }
 __name(createCurve, "createCurve");
 
-// node_modules/@noble/curves/esm/secp256k1.js
+// ../performant-relay/node_modules/@noble/curves/esm/secp256k1.js
 var secp256k1_CURVE = {
   p: BigInt("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"),
   n: BigInt("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"),
@@ -2753,12 +2774,22 @@ function percentile(samples, p) {
   return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))];
 }
 __name(percentile, "percentile");
+var ZERO_COUNTERS = { accepted: 0, billed: 0, inbound_unbilled: 0, rejected: 0, relayed_in: 0 };
+function summarizeLatency(samples) {
+  const round = /* @__PURE__ */ __name((v) => v === null ? null : Math.round(v * 100) / 100, "round");
+  return { samples: samples.length, p50_ms: round(percentile(samples, 50)), p95_ms: round(percentile(samples, 95)) };
+}
+__name(summarizeLatency, "summarizeLatency");
 var _RelayMetrics = class _RelayMetrics {
   constructor(capacity = 2048) {
     this.capacity = capacity;
     this.samples = [];
     this.next = 0;
-    this.counters = { accepted: 0, billed: 0, inbound_unbilled: 0, rejected: 0 };
+    this.counters = { ...ZERO_COUNTERS };
+  }
+  /** Restore persisted counters; counters added since they were saved start at zero. */
+  restore(saved) {
+    this.counters = { ...ZERO_COUNTERS, ...saved };
   }
   recordLatency(ms) {
     if (this.samples.length < this.capacity)
@@ -2768,13 +2799,57 @@ var _RelayMetrics = class _RelayMetrics {
       this.next = (this.next + 1) % this.capacity;
     }
   }
+  latencySamples() {
+    return [...this.samples];
+  }
   latency() {
-    const round = /* @__PURE__ */ __name((v) => v === null ? null : Math.round(v * 100) / 100, "round");
-    return { samples: this.samples.length, p50_ms: round(percentile(this.samples, 50)), p95_ms: round(percentile(this.samples, 95)) };
+    return summarizeLatency(this.samples);
   }
 };
 __name(_RelayMetrics, "RelayMetrics");
 var RelayMetrics = _RelayMetrics;
+function aggregateRegions(results) {
+  const ok = [];
+  const regions = {};
+  for (const [region, result] of results) {
+    if (result.status === "rejected") {
+      regions[region] = { error: String(result.reason?.message ?? result.reason) };
+      continue;
+    }
+    const s = result.value;
+    ok.push(s);
+    regions[region] = {
+      active_sockets: s.active_sockets,
+      accept_latency: s.accept_latency,
+      events: s.events,
+      hot_events: s.hot_events,
+      peer_pending: s.peer_pending,
+      uptime_seconds: s.uptime_seconds
+    };
+  }
+  const events = { ...ZERO_COUNTERS };
+  const pending = {};
+  for (const s of ok) {
+    for (const key of Object.keys(events))
+      events[key] += s.events[key] ?? 0;
+    for (const [patron, n] of Object.entries(s.pending_usage))
+      pending[patron] = (pending[patron] ?? 0) + n;
+  }
+  const started = ok.map((s) => s.started_at).filter((v) => v !== null);
+  const uptimes = ok.map((s) => s.uptime_seconds).filter((v) => v !== null);
+  return {
+    started_at: started.length > 0 ? Math.min(...started) : null,
+    uptime_seconds: uptimes.length > 0 ? Math.max(...uptimes) : null,
+    active_sockets: ok.reduce((a, s) => a + s.active_sockets, 0),
+    accept_latency: summarizeLatency(ok.flatMap((s) => s.accept_latency_samples)),
+    events,
+    pending_usage: pending,
+    msats_per_event: ok[0]?.msats_per_event ?? null,
+    hot_events: ok.length > 0 ? Math.max(...ok.map((s) => s.hot_events)) : null,
+    regions
+  };
+}
+__name(aggregateRegions, "aggregateRegions");
 
 // src/leaderboard.ts
 var LEADERBOARD_SIZE = 5;
@@ -3176,8 +3251,14 @@ var HOT_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_event_tags_name_value ON event_tags(tag_name, tag_value, event_id)`,
   `CREATE TABLE IF NOT EXISTS hot_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS archive_outbox (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, payload TEXT NOT NULL)`
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, payload TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS peer_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, peers TEXT NOT NULL, payload TEXT NOT NULL)`
 ];
+function peerList(peers) {
+  return `,${peers.join(",")},`;
+}
+__name(peerList, "peerList");
 function all(sql, query, ...params) {
   return sql.exec(query, ...params).toArray();
 }
@@ -3331,6 +3412,37 @@ var _HotEventStore = class _HotEventStore {
     this.init();
     return Number(first(this.sql, "SELECT COUNT(*) AS n FROM archive_outbox")?.n ?? 0);
   }
+  /**
+   * Queue one accepted stored event for its peer regions (ephemeral kinds never come here): one row
+   * per event, listing the peers that still need it, so a forward every peer takes costs one insert
+   * and one delete.
+   */
+  enqueuePeers(peers, event) {
+    this.init();
+    run(this.sql, "INSERT INTO peer_outbox (peers, payload) VALUES (?, ?)", peerList(peers), JSON.stringify(event));
+  }
+  /** The oldest queued events that `peer` still needs. */
+  peekPeerOutbox(peer, limit) {
+    this.init();
+    return all(this.sql, "SELECT seq, peers, payload FROM peer_outbox WHERE instr(peers, ?) > 0 ORDER BY seq ASC LIMIT ?", `,${peer},`, limit).map((row) => ({ seq: row.seq, peers: String(row.peers).split(",").filter(Boolean), event: JSON.parse(row.payload) }));
+  }
+  /** Record which peers still need each row; a row no peer needs is deleted. */
+  settlePeerOutbox(rows) {
+    if (rows.length === 0)
+      return;
+    this.storage.transactionSync(() => {
+      for (const row of rows) {
+        if (row.remaining.length === 0)
+          run(this.sql, "DELETE FROM peer_outbox WHERE seq = ?", row.seq);
+        else
+          run(this.sql, "UPDATE peer_outbox SET peers = ? WHERE seq = ?", peerList(row.remaining), row.seq);
+      }
+    });
+  }
+  peerOutboxSize() {
+    this.init();
+    return Number(first(this.sql, "SELECT COUNT(*) AS n FROM peer_outbox")?.n ?? 0);
+  }
   saveEventLocked(event) {
     if (first(this.sql, "SELECT 1 AS ok FROM events WHERE id = ? LIMIT 1", event.id)) {
       return { success: false, message: "duplicate: event already exists" };
@@ -3388,12 +3500,13 @@ var HotEventStore = _HotEventStore;
 
 // src/accounts.ts
 var ACCOUNT_COLS = "a.pubkey, a.balance_msats, a.cap_sats, a.expires_at, a.revoked, a.events_billed, a.updated_at";
-async function resolveKeys(db, pubkeys) {
+async function resolveKeys(db, pubkeys, nearestReplica = false) {
   const out = /* @__PURE__ */ new Map();
   if (pubkeys.length === 0)
     return out;
   const ph = pubkeys.map(() => "?").join(",");
-  const rows = await withD1Schema(db, () => db.prepare(
+  const reader = nearestReplica ? db.withSession("first-unconstrained") : db;
+  const rows = await withD1Schema(db, () => reader.prepare(
     `SELECT k.key AS key, k.child AS child, ${ACCOUNT_COLS} FROM (
        SELECT pubkey AS key, pubkey AS patron, 0 AS child FROM relay_accounts WHERE pubkey IN (${ph})
        UNION ALL
@@ -3580,7 +3693,7 @@ var _AdmissionControl = class _AdmissionControl {
         missing.push(pk);
     }
     if (missing.length > 0) {
-      const found = await resolveKeys(this.db, missing);
+      const found = await resolveKeys(this.db, missing, !fresh);
       for (const pk of missing) {
         const value = found.get(pk) ?? null;
         this.cache.set(pk, { value, at: t });
@@ -3697,13 +3810,136 @@ var _CreditMeter = class _CreditMeter {
 __name(_CreditMeter, "CreditMeter");
 var CreditMeter = _CreditMeter;
 
+// src/peers.ts
+var _PeerForwarder = class _PeerForwarder {
+  constructor(hot, send, now = () => Date.now()) {
+    this.hot = hot;
+    this.send = send;
+    this.now = now;
+    this.ephemeral = [];
+    this.inflight = null;
+  }
+  /** Queue an accepted event for its peers. Synchronous, so a stored event is durable before OK is sent. */
+  enqueue(event, peers) {
+    if (peers.length === 0)
+      return;
+    if (isEphemeralKind(event.kind))
+      this.ephemeral.push({ event, at: this.now(), peers: new Set(peers) });
+    else
+      this.hot.enqueuePeers(peers, event);
+  }
+  /** Events still waiting for at least one peer. */
+  pending() {
+    return this.hot.peerOutboxSize() + this.ephemeral.length;
+  }
+  /**
+   * Drain the queues to `peers`, every peer concurrently. One drain runs at a time; a caller
+   * arriving mid-drain joins it, and the drain picks up its event. Never rejects.
+   */
+  flush(peers) {
+    if (this.inflight)
+      return this.inflight;
+    const task = Promise.resolve().then(() => this.drain(peers));
+    this.inflight = task;
+    return task;
+  }
+  async drain(peers) {
+    const down = /* @__PURE__ */ new Set();
+    for (; ; ) {
+      this.dropExpiredEphemeral();
+      const batches = peers.filter((p) => !down.has(p)).map((peer) => {
+        const rows = this.hot.peekPeerOutbox(peer, PEER_BATCH_LIMIT);
+        const live = this.ephemeral.filter((e) => e.peers.has(peer)).slice(0, PEER_BATCH_LIMIT - rows.length);
+        return { peer, rows, live };
+      }).filter((b) => b.rows.length + b.live.length > 0);
+      if (batches.length === 0) {
+        this.inflight = null;
+        return;
+      }
+      const results = await Promise.allSettled(batches.map((b) => this.send(b.peer, [...b.rows.map((r) => r.event), ...b.live.map((e) => e.event)])));
+      const taken = /* @__PURE__ */ new Map();
+      batches.forEach((b, i) => {
+        const result = results[i];
+        for (const row of b.rows)
+          if (!taken.has(row.seq))
+            taken.set(row.seq, { row, by: /* @__PURE__ */ new Set() });
+        if (result.status === "rejected") {
+          down.add(b.peer);
+          console.error(`peer forward to ${b.peer} failed; will retry:`, result.reason);
+          return;
+        }
+        for (const row of b.rows)
+          taken.get(row.seq).by.add(b.peer);
+        for (const e of b.live)
+          e.peers.delete(b.peer);
+      });
+      this.hot.settlePeerOutbox([...taken.values()].filter(({ by }) => by.size > 0).map(({ row, by }) => ({ seq: row.seq, remaining: row.peers.filter((p) => !by.has(p)) })));
+      this.ephemeral = this.ephemeral.filter((e) => e.peers.size > 0);
+    }
+  }
+  dropExpiredEphemeral() {
+    const cutoff = this.now() - EPHEMERAL_FORWARD_TTL_MS;
+    this.ephemeral = this.ephemeral.filter((e) => e.at > cutoff);
+  }
+};
+__name(_PeerForwarder, "PeerForwarder");
+var PeerForwarder = _PeerForwarder;
+
+// src/regions.ts
+var ALL_REGIONS = Object.keys(RELAY_REGIONS);
+function isRelayRegion(value) {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(RELAY_REGIONS, value);
+}
+__name(isRelayRegion, "isRelayRegion");
+function regionFor(cf) {
+  const continent = cf?.continent?.toUpperCase() ?? "";
+  const lon = cf?.longitude ? Number(cf.longitude) : NaN;
+  for (const rule of REGION_ROUTES) {
+    if (rule.continent !== continent)
+      continue;
+    const bounded = rule.minLon !== void 0 || rule.maxLon !== void 0;
+    if (bounded && !Number.isFinite(lon))
+      continue;
+    if (rule.minLon !== void 0 && lon < rule.minLon)
+      continue;
+    if (rule.maxLon !== void 0 && lon >= rule.maxLon)
+      continue;
+    return rule.region;
+  }
+  return DEFAULT_RELAY_REGION;
+}
+__name(regionFor, "regionFor");
+function peersOf(self) {
+  return ALL_REGIONS.filter((r) => r !== self);
+}
+__name(peersOf, "peersOf");
+function regionStub(env, region) {
+  const { name, locationHint } = RELAY_REGIONS[region];
+  return env.RELAY_DO.get(env.RELAY_DO.idFromName(name), { locationHint });
+}
+__name(regionStub, "regionStub");
+function regionFetch(env, region, input, init) {
+  const request = new Request(input, init);
+  request.headers.set(RELAY_REGION_HEADER, region);
+  return regionStub(env, region).fetch(request);
+}
+__name(regionFetch, "regionFetch");
+async function eachRegion(fn) {
+  const settled = await Promise.allSettled(ALL_REGIONS.map(fn));
+  return new Map(ALL_REGIONS.map((r, i) => [r, settled[i]]));
+}
+__name(eachRegion, "eachRegion");
+
 // src/durable-object.ts
 var STARTED_KEY = "metrics:started_at";
 var COUNTERS_KEY = "metrics:counters";
+var REGION_KEY = "region";
+var RETIRED_CLOSE_REASON = "relay moved to regional objects; reconnect";
 var EPHEMERAL_DEDUPE_MS = 5 * 6e4;
 var INTERNAL_METRICS_PATH = "/internal/metrics";
 var INTERNAL_FLUSH_PATH = "/internal/flush";
 var INTERNAL_PRUNE_PATH = "/internal/prune";
+var INTERNAL_PEER_EVENTS_PATH = "/internal/peer-events";
 var _RelayDO = class _RelayDO {
   constructor(state, env) {
     this.state = state;
@@ -3711,6 +3947,8 @@ var _RelayDO = class _RelayDO {
     this.sessions = /* @__PURE__ */ new Map();
     this.seenEphemeral = /* @__PURE__ */ new Map();
     this.metrics = new RelayMetrics();
+    /** This object's region, learned from the Worker's header and kept in storage; null for the retired singleton. */
+    this.region = null;
     this.startedAt = null;
     this.countersLoaded = false;
     this.hydrating = null;
@@ -3720,6 +3958,7 @@ var _RelayDO = class _RelayDO {
     this.admission = new AdmissionControl(env.RELAY_DATABASE, this.config, (p) => this.meter.pendingFor(p));
     this.hot = new HotEventStore(state.storage);
     this.hot.init();
+    this.peers = new PeerForwarder(this.hot, (peer, events) => this.sendToPeer(peer, events));
     this.ready = state.blockConcurrencyWhile(async () => {
       await this.meter.load();
       this.startedAt = await state.storage.get(STARTED_KEY) ?? null;
@@ -3729,23 +3968,33 @@ var _RelayDO = class _RelayDO {
       }
       const counters = await state.storage.get(COUNTERS_KEY);
       if (counters)
-        this.metrics.counters = counters;
+        this.metrics.restore(counters);
+      const region = await state.storage.get(REGION_KEY);
+      if (isRelayRegion(region))
+        this.region = region;
       this.countersLoaded = true;
       await this.hydrateHotStore();
       await this.restoreSessions();
     });
   }
   // -----------------------------------------------------------------------
-  // HTTP entry: WebSocket upgrade, internal metrics/flush/prune from the Worker
+  // HTTP entry: WebSocket upgrade, internal metrics/flush/prune from the Worker, peer events
   // -----------------------------------------------------------------------
   async fetch(request) {
     await this.ready;
+    await this.learnRegion(request.headers.get(RELAY_REGION_HEADER));
     const url = new URL(request.url);
+    if (url.pathname === INTERNAL_PEER_EVENTS_PATH && request.method === "POST") {
+      const body = await request.json();
+      const relayed = await this.receivePeerEvents(Array.isArray(body.events) ? body.events : []);
+      return Response.json({ relayed });
+    }
     if (url.pathname === INTERNAL_METRICS_PATH)
       return Response.json(await this.metricsSnapshot());
     if (url.pathname === INTERNAL_FLUSH_PATH) {
       await this.flushMeter();
       await this.flushArchive();
+      await this.flushPeers();
       return Response.json({ flushed: true, pending: this.meter.snapshot() });
     }
     if (url.pathname === INTERNAL_PRUNE_PATH) {
@@ -3786,7 +4035,9 @@ var _RelayDO = class _RelayDO {
       this.hot.enqueue({ op: "prune", nowSeconds: Math.floor(Date.now() / 1e3) });
     }
     await this.flushArchive();
-    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0) {
+    await this.flushPeers();
+    this.closeIfRetired();
+    if (this.state.getWebSockets().length > 0 || this.meter.totalPending() > 0 || this.hot.outboxSize() > 0 || this.peers.pending() > 0) {
       await this.state.storage.setAlarm(Date.now() + this.config.flushIntervalMs);
     }
   }
@@ -3810,15 +4061,91 @@ var _RelayDO = class _RelayDO {
   async metricsSnapshot() {
     const now = Date.now();
     return {
+      region: this.region,
       started_at: this.startedAt === null ? null : Math.floor(this.startedAt / 1e3),
       uptime_seconds: this.startedAt === null ? null : Math.floor((now - this.startedAt) / 1e3),
       active_sockets: this.state.getWebSockets().length,
       accept_latency: this.metrics.latency(),
+      accept_latency_samples: this.metrics.latencySamples(),
       events: { ...this.metrics.counters },
       pending_usage: this.meter.snapshot(),
       msats_per_event: this.config.msatsPerEvent,
-      hot_events: this.hot.countEvents()
+      hot_events: this.hot.countEvents(),
+      peer_pending: this.peers.pending()
     };
+  }
+  // -----------------------------------------------------------------------
+  // Regions and peer fan-out
+  // -----------------------------------------------------------------------
+  async learnRegion(header) {
+    if (!isRelayRegion(header) || header === this.region)
+      return;
+    this.region = header;
+    await this.state.storage.put(REGION_KEY, header);
+  }
+  /**
+   * An object never stamped with a region is the retired singleton. Hibernated sockets survive a
+   * deploy, so once its usage and archive are flushed it closes them (1012, service restart) and
+   * clients reconnect through the Worker to their regional object.
+   */
+  closeIfRetired() {
+    if (this.region !== null)
+      return;
+    for (const ws of this.state.getWebSockets()) {
+      try {
+        ws.close(1012, RETIRED_CLOSE_REASON);
+      } catch (error) {
+        console.error("retired socket close failed:", error);
+      }
+    }
+  }
+  peerRegions() {
+    return this.region === null ? [] : peersOf(this.region);
+  }
+  flushPeers() {
+    return this.peers.flush(this.peerRegions());
+  }
+  async sendToPeer(peer, events) {
+    const res = await regionFetch(this.env, peer, `https://relay-do${INTERNAL_PEER_EVENTS_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ events })
+    });
+    if (!res.ok)
+      throw new Error(`peer ${peer} answered ${res.status}`);
+  }
+  /** Forward an accepted event to every peer after the local broadcast, without holding up the OK. */
+  forwardToPeers(event) {
+    const peers = this.peerRegions();
+    if (peers.length === 0)
+      return;
+    this.peers.enqueue(event, peers);
+    this.defer(this.peers.flush(peers).then(() => this.peers.pending() > 0 ? this.ensureAlarm() : void 0));
+  }
+  /**
+   * Events another region already admitted and billed: no admission, billing, archive or
+   * re-forwarding here. Stored kinds go into this hot store (a duplicate is skipped, so a retried
+   * batch is not delivered twice); ephemeral kinds are only broadcast, deduplicated by id.
+   */
+  async receivePeerEvents(events) {
+    let relayed = 0;
+    for (const event of events) {
+      if (!event || typeof event.id !== "string" || !Number.isInteger(event.kind))
+        continue;
+      if (isEphemeralKind(event.kind)) {
+        if (!this.markEphemeralSeen(event.id))
+          continue;
+      } else {
+        await this.hydrateHotStore();
+        const result = event.kind === DELETION_KIND ? this.hot.applyDeletion(event) : this.hot.saveEvent(event);
+        if (!result.success)
+          continue;
+      }
+      this.metrics.counters.relayed_in++;
+      relayed++;
+      await this.broadcast(event);
+    }
+    return relayed;
   }
   // -----------------------------------------------------------------------
   // Hot store hydration and D1 archive
@@ -4039,10 +4366,8 @@ var _RelayDO = class _RelayDO {
       const ephemeral = isEphemeralKind(event.kind);
       let message = "";
       if (ephemeral) {
-        this.pruneSeen(Date.now());
-        if (this.seenEphemeral.has(event.id))
+        if (!this.markEphemeralSeen(event.id))
           return ok(event.id, false, "duplicate: event already seen");
-        this.seenEphemeral.set(event.id, Date.now());
         message = "ephemeral: broadcast only";
       } else {
         await this.hydrateHotStore();
@@ -4065,18 +4390,25 @@ var _RelayDO = class _RelayDO {
       this.metrics.counters.accepted++;
       this.metrics.recordLatency(performance.now() - started);
       await this.broadcast(event);
+      this.forwardToPeers(event);
       ok(event.id, true, message);
     } catch (error) {
       console.error("handleEvent failed:", error);
       ok(event?.id ?? "", false, `error: ${error?.message ?? error}`);
     }
   }
-  pruneSeen(now) {
-    if (this.seenEphemeral.size < 1e4)
-      return;
-    for (const [id, t] of this.seenEphemeral)
-      if (now - t > EPHEMERAL_DEDUPE_MS)
-        this.seenEphemeral.delete(id);
+  /** Record an ephemeral id; false when it was already seen within the dedupe window. */
+  markEphemeralSeen(id) {
+    const now = Date.now();
+    if (this.seenEphemeral.size >= 1e4) {
+      for (const [seen, t] of this.seenEphemeral)
+        if (now - t > EPHEMERAL_DEDUPE_MS)
+          this.seenEphemeral.delete(seen);
+    }
+    if (this.seenEphemeral.has(id))
+      return false;
+    this.seenEphemeral.set(id, now);
+    return true;
   }
   async handleReq(session, message) {
     const [, subId, ...filters] = message;
@@ -4515,15 +4847,25 @@ __name(dispatch, "dispatch");
 
 // src/relay-worker.ts
 var NIP11_CACHE_CONTROL = "public, max-age=300, s-maxage=300";
-function relayStub(env) {
-  return env.RELAY_DO.get(env.RELAY_DO.idFromName(RELAY_DO_NAME), { locationHint: RELAY_DO_LOCATION_HINT });
+function eachRegionCall(env, path) {
+  return eachRegion(async (region) => {
+    const res = await regionFetch(env, region, `https://relay-do${path}`);
+    if (!res.ok)
+      throw new Error(`${region} ${path} answered ${res.status}`);
+    return await res.json();
+  });
 }
-__name(relayStub, "relayStub");
+__name(eachRegionCall, "eachRegionCall");
 async function relayMetrics(env) {
-  const res = await relayStub(env).fetch(`https://relay-do${INTERNAL_METRICS_PATH}`);
-  return await res.json();
+  return aggregateRegions(await eachRegionCall(env, INTERNAL_METRICS_PATH));
 }
 __name(relayMetrics, "relayMetrics");
+function logFailures(what, results) {
+  for (const [region, r] of results)
+    if (r.status === "rejected")
+      console.error(`${what} failed in ${region}:`, r.reason);
+}
+__name(logFailures, "logFailures");
 function relayInfo(env) {
   const cfg = resolveConfig(env);
   return {
@@ -4592,7 +4934,7 @@ var relay_worker_default = {
         return await handleManagement(request, env, { relayMetrics: () => relayMetrics(env) });
       }
       if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-        return await relayStub(env).fetch(request);
+        return await regionFetch(env, regionFor(request.cf), request);
       }
       if (request.method !== "GET")
         return new Response("Method not allowed", { status: 405 });
@@ -4605,19 +4947,11 @@ var relay_worker_default = {
       return new Response("Internal Server Error", { status: 500 });
     }
   },
-  /** Daily retention: NIP-40 expirations, then per-kind age limits, then the leaderboard. Also flushes pending usage. */
+  /** Daily retention in every region: NIP-40 expirations, then per-kind age limits, then the leaderboard. Also flushes pending usage. */
   async scheduled(_event, env) {
     await ensureSchema(env.RELAY_DATABASE);
-    try {
-      await relayStub(env).fetch(`https://relay-do${INTERNAL_FLUSH_PATH}`);
-    } catch (error) {
-      console.error("pre-prune flush failed:", error);
-    }
-    try {
-      await relayStub(env).fetch(`https://relay-do${INTERNAL_PRUNE_PATH}`);
-    } catch (error) {
-      console.error("hot-store prune failed:", error);
-    }
+    logFailures("pre-prune flush", await eachRegionCall(env, INTERNAL_FLUSH_PATH));
+    logFailures("hot-store prune", await eachRegionCall(env, INTERNAL_PRUNE_PATH));
     const result = await pruneEvents(env.RELAY_DATABASE, resolveConfig(env).retentionSeconds);
     console.log(`retention prune: ${result.expired} expired (NIP-40), ${result.byAge} past retention`);
     try {

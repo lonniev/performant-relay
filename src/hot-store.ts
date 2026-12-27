@@ -1,4 +1,5 @@
-// RelayDO SQLite hot store: local events/event_tags, D1 hydration, and archive outbox.
+// RelayDO SQLite hot store: local events/event_tags, D1 hydration, the D1 archive outbox, and
+// the peer outbox of stored events not yet forwarded to the other regions.
 // REQ reads and EVENT writes hit this store; D1 is an asynchronous archive.
 import { expirationOf, isReplaceableKind } from './config';
 import {
@@ -24,7 +25,17 @@ const HOT_SCHEMA: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS hot_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS archive_outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, payload TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS peer_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, peers TEXT NOT NULL, payload TEXT NOT NULL)`,
 ];
+
+/** A queued stored event and the peer regions that have not yet taken it. */
+export interface PeerOutboxRow { seq: number; peers: string[]; event: NostrEvent }
+
+/** Peers as ',enam,weur,' so one peer is matched exactly with instr(). */
+function peerList(peers: readonly string[]): string {
+  return `,${peers.join(',')},`;
+}
 
 export type ArchiveOp =
   | { op: 'event'; event: NostrEvent }
@@ -190,6 +201,39 @@ export class HotEventStore {
   outboxSize(): number {
     this.init();
     return Number(first(this.sql, 'SELECT COUNT(*) AS n FROM archive_outbox')?.n ?? 0);
+  }
+
+  /**
+   * Queue one accepted stored event for its peer regions (ephemeral kinds never come here): one row
+   * per event, listing the peers that still need it, so a forward every peer takes costs one insert
+   * and one delete.
+   */
+  enqueuePeers(peers: readonly string[], event: NostrEvent): void {
+    this.init();
+    run(this.sql, 'INSERT INTO peer_outbox (peers, payload) VALUES (?, ?)', peerList(peers), JSON.stringify(event));
+  }
+
+  /** The oldest queued events that `peer` still needs. */
+  peekPeerOutbox(peer: string, limit: number): PeerOutboxRow[] {
+    this.init();
+    return all(this.sql, 'SELECT seq, peers, payload FROM peer_outbox WHERE instr(peers, ?) > 0 ORDER BY seq ASC LIMIT ?', `,${peer},`, limit)
+      .map(row => ({ seq: row.seq, peers: String(row.peers).split(',').filter(Boolean), event: JSON.parse(row.payload) as NostrEvent }));
+  }
+
+  /** Record which peers still need each row; a row no peer needs is deleted. */
+  settlePeerOutbox(rows: readonly { seq: number; remaining: readonly string[] }[]): void {
+    if (rows.length === 0) return;
+    this.storage.transactionSync(() => {
+      for (const row of rows) {
+        if (row.remaining.length === 0) run(this.sql, 'DELETE FROM peer_outbox WHERE seq = ?', row.seq);
+        else run(this.sql, 'UPDATE peer_outbox SET peers = ? WHERE seq = ?', peerList(row.remaining), row.seq);
+      }
+    });
+  }
+
+  peerOutboxSize(): number {
+    this.init();
+    return Number(first(this.sql, 'SELECT COUNT(*) AS n FROM peer_outbox')?.n ?? 0);
   }
 
   private saveEventLocked(event: NostrEvent): StoreResult {

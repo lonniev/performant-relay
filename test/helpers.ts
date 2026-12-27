@@ -1,5 +1,9 @@
-// Test helpers: a D1 adapter over node:sqlite, signed events, and a fake hibernatable DO state.
+// Test helpers: a D1 adapter over node:sqlite, signed events, a fake hibernatable DO state, and a
+// fake RELAY_DO namespace that holds one RelayDO per regional name.
 import { DatabaseSync } from 'node:sqlite';
+import { RELAY_REGIONS, type RelayRegion } from '../src/config';
+import { RelayDO } from '../src/durable-object';
+import { regionFetch } from '../src/regions';
 import { schnorr } from '@noble/curves/secp256k1.js';
 import { createHash } from 'node:crypto';
 
@@ -173,4 +177,52 @@ export function fakeCtx() {
     passThroughOnException: () => {},
     flush: async () => { await Promise.all(pending.splice(0, pending.length)); },
   };
+}
+
+/**
+ * A RELAY_DO namespace that creates one RelayDO (with its own fake state) per object name, all
+ * sharing one D1. `failing` names make their stub throw, to exercise peer-forward retries.
+ */
+export function regionalRelays(db: any, vars: Record<string, string> = {}) {
+  const objects = new Map<string, { relay: any; state: any }>();
+  const hints = new Map<string, unknown>();
+  const failing = new Set<string>();
+  const env: any = { RELAY_DATABASE: db, ...vars };
+  const objectFor = (name: string) => {
+    let o = objects.get(name);
+    if (!o) {
+      const state = fakeState();
+      o = { state, relay: new RelayDO(state, env) };
+      objects.set(name, o);
+    }
+    return o;
+  };
+  env.RELAY_DO = {
+    idFromName: (name: string) => name,
+    get: (name: string, opts?: { locationHint?: string }) => {
+      hints.set(name, opts?.locationHint);
+      return {
+        fetch: async (input: RequestInfo, init?: RequestInit) => {
+          if (failing.has(name)) throw new Error(`${name} unreachable`);
+          return objectFor(name).relay.fetch(input instanceof Request ? input : new Request(input, init));
+        },
+      };
+    },
+  };
+  /** The region's object, stamped with its region through the Worker's own path, plus a client on it. */
+  const join = async (region: RelayRegion, ip?: string) => {
+    await regionFetch(env, region, 'https://relay-do/internal/metrics');
+    const o = objectFor(RELAY_REGIONS[region].name);
+    return { ...o, client: connect(o.relay, o.state, ip) };
+  };
+  const of = (region: RelayRegion) => objectFor(RELAY_REGIONS[region].name);
+  /** Settle every object's waitUntil work, including work it schedules on its peers. */
+  const settle = async () => {
+    for (let pass = 0; pass < 10; pass++) {
+      const busy = [...objects.values()].filter(o => o.state.pending.length > 0);
+      if (busy.length === 0) return;
+      for (const o of busy) await o.state.flushWaitUntil();
+    }
+  };
+  return { env, objects, hints, failing, objectFor, of, join, settle };
 }

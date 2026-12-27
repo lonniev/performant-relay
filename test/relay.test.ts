@@ -5,7 +5,7 @@ import { RateLimiter } from '../src/types';
 import { isProtocolKind, MSG_KIND_NOT_ALLOWED, MSG_EXHAUSTED, MSG_NOT_FUNDED } from '../src/config';
 import { percentile } from '../src/metrics';
 import { ensureSchema, pruneEvents } from '../src/store';
-import { makeD1, keypair, signEvent, fakeState, connect, nip98Header } from './helpers';
+import { makeD1, keypair, signEvent, fakeState, connect, nip98Header, regionalRelays } from './helpers';
 
 const patron = keypair();
 const child = keypair();
@@ -319,20 +319,17 @@ describe('management API', () => {
     return { status: res.status, body: await res.json() as any };
   }
 
-  function envFor(db: any, relay: any) {
-    return {
-      RELAY_DATABASE: db,
-      OPERATOR_PUBKEY: operator.pk,
-      RELAY_DO: {
-        idFromName: (n: string) => n,
-        get: (_id: string, _opts?: unknown) => ({ fetch: (u: string) => relay.fetch(new Request(u)) }),
-      },
-    };
+  /** The operator's env over all four regional objects, with a client on the eastern one. */
+  async function regionalSetup() {
+    const db = makeD1();
+    await ensureSchema(db);
+    const relays = regionalRelays(db, { OPERATOR_PUBKEY: operator.pk });
+    const enam = await relays.join('enam');
+    return { db, env: relays.env, state: enam.state, client: enam.client, relays };
   }
 
   it('credits idempotently by grant_id and rejects non-operator callers', async () => {
-    const { db, relay } = await setup();
-    const env = envFor(db, relay);
+    const { db, env } = await regionalSetup();
     const first = await call(env, operator.sk, 'credit_account', [patron.pk, 50, 'grant-1']);
     expect(first.status).toBe(200);
     expect(first.body.result.duplicate).toBe(false);
@@ -351,8 +348,7 @@ describe('management API', () => {
   });
 
   it('registers child keys, reports status, revokes, and returns metrics', async () => {
-    const { db, relay, state, client } = await setup();
-    const env = envFor(db, relay);
+    const { db, env, relays, client } = await regionalSetup();
     await call(env, operator.sk, 'credit_account', [patron.pk, 10, 'g1']);
     const reg = await call(env, operator.sk, 'register_child_key', [child.pk, patron.pk]);
     expect(reg.body.result.registered).toBe(true);
@@ -365,7 +361,10 @@ describe('management API', () => {
 
     const metrics = await call(env, operator.sk, 'relay_metrics');
     expect(metrics.body.result.events.billed).toBe(1);
-    expect(metrics.body.result.active_sockets).toBe(state.getWebSockets().length);
+    expect(metrics.body.result.active_sockets).toBe(1);
+    expect(Object.keys(metrics.body.result.regions).sort()).toEqual(['apac', 'enam', 'weur', 'wnam']);
+    expect(metrics.body.result.regions.enam.events.billed).toBe(1);
+    expect(relays.objects.size).toBe(4);
     expect(metrics.body.result.accept_latency.samples).toBe(1);
     expect(metrics.body.result.pending_unflushed_events).toBe(1);
     expect(typeof metrics.body.result.uptime_seconds).toBe('number');
@@ -379,8 +378,7 @@ describe('management API', () => {
   });
 
   it('serves NIP-11 and does not serve NIP-05', async () => {
-    const { db, relay } = await setup();
-    const env = envFor(db, relay);
+    const { env } = await regionalSetup();
     const info = await worker.fetch(new Request(url, { headers: { Accept: 'application/nostr+json' } }), env as any, {} as any);
     expect((await info.json() as any).name).toBe('PerformantRelay');
     expect(info.headers.get('Cache-Control')).toBe('public, max-age=300, s-maxage=300');

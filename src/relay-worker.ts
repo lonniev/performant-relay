@@ -1,27 +1,34 @@
 // PerformantRelay data plane: wss://performant.tollbooth-dpyc.org
-// Routes WebSocket clients to the single RelayDO, serves NIP-11, and hosts the
+// Routes each WebSocket client to its nearest regional RelayDO, serves NIP-11, and hosts the
 // operator NIP-86 management API. No apex or NIP-05 duties.
-import {
-  CONSOLE_URL, RELAY_DO_LOCATION_HINT, RELAY_DO_NAME, RELAY_HOST, RELAY_VERSION, resolveConfig,
-} from './config';
+import { CONSOLE_URL, RELAY_HOST, RELAY_VERSION, resolveConfig } from './config';
 import { RelayDO, INTERNAL_FLUSH_PATH, INTERNAL_METRICS_PATH, INTERNAL_PRUNE_PATH } from './durable-object';
 import { pruneLeaderboard } from './leaderboard';
 import { handleManagement, isManagementRequest, managementPreflight } from './management';
+import { aggregateRegions, type RegionSnapshot } from './metrics';
+import { eachRegion, regionFetch, regionFor } from './regions';
 import { ensureSchema, pruneEvents } from './store';
 import type { Env } from './types';
 
 export { RelayDO };
-export { RELAY_DO_LOCATION_HINT, RELAY_DO_NAME };
 
 const NIP11_CACHE_CONTROL = 'public, max-age=300, s-maxage=300';
 
-export function relayStub(env: Env): DurableObjectStub {
-  return env.RELAY_DO.get(env.RELAY_DO.idFromName(RELAY_DO_NAME), { locationHint: RELAY_DO_LOCATION_HINT });
+/** GET an internal path on every regional object; a failing region is reported, not thrown. */
+function eachRegionCall<T>(env: Env, path: string): Promise<Map<string, PromiseSettledResult<T>>> {
+  return eachRegion(async region => {
+    const res = await regionFetch(env, region, `https://relay-do${path}`);
+    if (!res.ok) throw new Error(`${region} ${path} answered ${res.status}`);
+    return await res.json<T>();
+  });
 }
 
-async function relayMetrics(env: Env): Promise<Record<string, any>> {
-  const res = await relayStub(env).fetch(`https://relay-do${INTERNAL_METRICS_PATH}`);
-  return await res.json();
+async function relayMetrics(env: Env) {
+  return aggregateRegions(await eachRegionCall<RegionSnapshot>(env, INTERNAL_METRICS_PATH));
+}
+
+function logFailures(what: string, results: Map<string, PromiseSettledResult<unknown>>): void {
+  for (const [region, r] of results) if (r.status === 'rejected') console.error(`${what} failed in ${region}:`, r.reason);
 }
 
 function relayInfo(env: Env) {
@@ -89,7 +96,7 @@ export default {
         return await handleManagement(request, env, { relayMetrics: () => relayMetrics(env) });
       }
       if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
-        return await relayStub(env).fetch(request);
+        return await regionFetch(env, regionFor(request.cf as IncomingRequestCfProperties | undefined), request);
       }
       if (request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
       if ((request.headers.get('Accept') || '').includes('application/nostr+json')) {
@@ -102,19 +109,11 @@ export default {
     }
   },
 
-  /** Daily retention: NIP-40 expirations, then per-kind age limits, then the leaderboard. Also flushes pending usage. */
+  /** Daily retention in every region: NIP-40 expirations, then per-kind age limits, then the leaderboard. Also flushes pending usage. */
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
     await ensureSchema(env.RELAY_DATABASE);
-    try {
-      await relayStub(env).fetch(`https://relay-do${INTERNAL_FLUSH_PATH}`);
-    } catch (error) {
-      console.error('pre-prune flush failed:', error);
-    }
-    try {
-      await relayStub(env).fetch(`https://relay-do${INTERNAL_PRUNE_PATH}`);
-    } catch (error) {
-      console.error('hot-store prune failed:', error);
-    }
+    logFailures('pre-prune flush', await eachRegionCall(env, INTERNAL_FLUSH_PATH));
+    logFailures('hot-store prune', await eachRegionCall(env, INTERNAL_PRUNE_PATH));
     const result = await pruneEvents(env.RELAY_DATABASE, resolveConfig(env).retentionSeconds);
     console.log(`retention prune: ${result.expired} expired (NIP-40), ${result.byAge} past retention`);
     try {

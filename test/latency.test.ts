@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RelayDO } from '../src/durable-object';
-import worker, { RELAY_DO_LOCATION_HINT, RELAY_DO_NAME } from '../src/relay-worker';
+import worker from '../src/relay-worker';
 import { ensureSchema } from '../src/store';
 import { WS_ATTACHMENT_LIMIT_BYTES } from '../src/config';
 import {
-  connect, fakeCaches, fakeCtx, fakeState, keypair, makeD1, nip98Header, signEvent,
+  connect, fakeCaches, fakeCtx, fakeState, keypair, makeD1, signEvent,
 } from './helpers';
 
 const patron = keypair();
@@ -333,40 +333,5 @@ describe('NIP-11 edge cache', () => {
     const second = await worker.fetch(new Request(url, { headers: { Accept: 'application/nostr+json' } }), env as any, ctx as any);
     expect(second.headers.get('Cache-Control')).toBe('public, max-age=300, s-maxage=300');
     expect((await second.json() as any).name).toBe('PerformantRelay');
-  });
-});
-
-describe('RelayDO placement', () => {
-  const url = 'https://performant.tollbooth-dpyc.org/';
-
-  it('obtains the rotated RelayDO stub with locationHint enam for metrics and cron paths', async () => {
-    const { db, relay } = await setup();
-    const gets: { id: string; opts: unknown }[] = [];
-    const names: string[] = [];
-    const env = {
-      RELAY_DATABASE: db,
-      OPERATOR_PUBKEY: operator.pk,
-      RELAY_DO: {
-        idFromName: (n: string) => { names.push(n); return n; },
-        get: (id: string, opts: unknown) => {
-          gets.push({ id, opts });
-          return { fetch: (input: RequestInfo) => relay.fetch(input instanceof Request ? input : new Request(String(input))) };
-        },
-      },
-    };
-
-    const body = JSON.stringify({ method: 'relay_metrics', params: [] });
-    await worker.fetch(new Request(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/nostr+json+rpc', Authorization: await nip98Header(operator.sk, url, 'POST', body) },
-      body,
-    }), env as any, fakeCtx() as any);
-    await worker.scheduled({} as any, env as any);
-    expect(names.length).toBeGreaterThan(0);
-    expect(names.every(n => n === RELAY_DO_NAME)).toBe(true);
-    expect(RELAY_DO_NAME).toBe('relay-enam-v2');
-    expect(RELAY_DO_LOCATION_HINT).toBe('enam');
-    expect(gets.length).toBeGreaterThan(0);
-    for (const call of gets) expect(call.opts).toEqual({ locationHint: 'enam' });
   });
 });
