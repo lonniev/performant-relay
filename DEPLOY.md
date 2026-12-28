@@ -50,3 +50,13 @@ Deploy the relay **before** the MCP's `performantrelay_run_race`, with Lonnie's 
    clears the old leaderboard, so no browser submission from the old console lands after the clear.
 4. Rollback: `npx wrangler rollback`. The old code bills operator race pings again, which an MCP race
    then reports as not delivered; the cleared rows do not come back.
+
+## Most recent Speedometer race
+
+Deploy the relay **before** the MCP console that shows the most recent race, with Lonnie's OK:
+
+1. Merge the PR after CI is green.
+2. From a clean checkout of `main`: `npm ci && npm run check:bundle && npx wrangler d1 migrations apply performant-relay --remote`
+   adds the one-row `race_latest` table (0004). The Worker also creates it on its first management call if it is missing.
+3. `npx wrangler deploy --message "performant-relay latest race (main <sha>)"`, then deploy the MCP and its console.
+4. Rollback: `npx wrangler rollback`. The old code ignores `race_latest`; the table can stay.

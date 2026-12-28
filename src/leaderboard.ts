@@ -25,7 +25,43 @@ export const LEADERBOARD_SCHEMA: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS race_leaderboard (
     relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
     submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS race_latest (
+    id INTEGER PRIMARY KEY CHECK (id = 1), snapshot_json TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
 ];
+
+/** The largest race snapshot kept, as UTF-8 JSON. A full 6-relay, 20-ping race is about 11 KB. */
+export const MAX_SNAPSHOT_BYTES = 64 * 1024;
+
+/**
+ * The optional race snapshot of leaderboard_submit: the finished race as the MCP
+ * returned it (race_id, started_at, pings, leader, relays). Kept as given, bounded in size.
+ */
+export function checkSnapshot(raw: unknown): string | { error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'race snapshot must be an object' };
+  const json = JSON.stringify(raw);
+  if (new TextEncoder().encode(json).byteLength > MAX_SNAPSHOT_BYTES) {
+    return { error: `race snapshot must be at most ${MAX_SNAPSHOT_BYTES} bytes of JSON` };
+  }
+  return json;
+}
+
+export async function saveLatestRace(db: D1Database, json: string, now: number): Promise<void> {
+  await db.prepare(
+    `INSERT INTO race_latest (id, snapshot_json, recorded_at) VALUES (1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET snapshot_json = excluded.snapshot_json, recorded_at = excluded.recorded_at`,
+  ).bind(json, now).run();
+}
+
+/** The most recent stored race, or null when none is stored yet. */
+export async function latestRace(db: D1Database): Promise<unknown> {
+  const row = await db.prepare('SELECT snapshot_json FROM race_latest WHERE id = 1').first<{ snapshot_json: string }>();
+  if (!row) return null;
+  try {
+    return JSON.parse(row.snapshot_json);
+  } catch {
+    return null;
+  }
+}
 
 export interface LeaderboardEntry {
   rank: number;
