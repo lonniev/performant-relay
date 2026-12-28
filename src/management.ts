@@ -12,19 +12,21 @@
 //   unregister_child_key  [child_pubkey]
 //   account_status        [pubkey]            (patron or child key)
 //   relay_metrics         []
-//   leaderboard_submit    [submitter_pubkey, results]   (one race the MCP ran; see leaderboard.ts)
-//   leaderboard_top       []
+//   leaderboard_submit    [submitter_pubkey, results, race?]   (one race the MCP ran; see leaderboard.ts;
+//                         results may be empty when race is given and no lane was eligible)
+//   leaderboard_top       []   (answers { board, latest_race })
 import { HEX64 } from './crypto';
 import { verifyNip98 } from './nip98';
 import {
   creditAccount, getAccount, listChildKeys, resolveKeys, revokeAccount, registerChildKey, unregisterChildKey,
 } from './accounts';
-import { submitResults, topLeaderboard } from './leaderboard';
+import { checkSnapshot, latestRace, saveLatestRace, submitResults, topLeaderboard } from './leaderboard';
 import { ensureSchema } from './store';
 import type { Env } from './types';
 
 export const NIP86_CONTENT_TYPE = 'application/nostr+json+rpc';
-const MAX_BODY_BYTES = 16 * 1024;
+// Fits a leaderboard submission plus a race snapshot of up to 64 KB.
+const MAX_BODY_BYTES = 96 * 1024;
 
 const MANAGEMENT_METHODS = [
   'supportedmethods', 'credit_account', 'revoke_account', 'register_child_key',
@@ -189,12 +191,22 @@ async function dispatch(method: string, params: unknown[], db: D1Database, now: 
     case 'leaderboard_submit': {
       const submitter = pubkeyParam(params, 0, 'submitter_pubkey');
       if (isErr(submitter)) return submitter;
-      const r = await submitResults(db, submitter, params[1], now);
-      return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
+      const snapshot = params[2] === undefined || params[2] === null ? null : checkSnapshot(params[2]);
+      if (snapshot !== null && typeof snapshot !== 'string') return snapshot;
+      const results = params[1];
+      // A race where no lane delivered every ping has nothing for the leaderboard, but is still the latest race.
+      if (snapshot !== null && Array.isArray(results) && results.length === 0) {
+        await saveLatestRace(db, snapshot, now);
+        return { result: { board: await topLeaderboard(db, now), ranked: {} } };
+      }
+      const r = await submitResults(db, submitter, results, now);
+      if (!r.ok) return { error: r.error };
+      if (snapshot !== null) await saveLatestRace(db, snapshot, now);
+      return { result: { board: r.board, ranked: r.ranked } };
     }
 
     case 'leaderboard_top':
-      return { result: { board: await topLeaderboard(db, now) } };
+      return { result: { board: await topLeaderboard(db, now), latest_race: await latestRace(db) } };
 
     default:
       return { error: `unsupported method: ${method}` };

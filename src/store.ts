@@ -5,7 +5,7 @@ import type { Env, NostrEvent, NostrFilter, QueryResult } from './types';
 
 export type D1Like = D1Database;
 
-/** Mirrors migrations/ (0001 relay tables, 0002 Speedometer leaderboard); idempotent, run once per isolate. */
+/** Mirrors migrations/ (0001 relay tables, 0002 Speedometer leaderboard, 0004 latest race); idempotent, run once per isolate. */
 const SCHEMA: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, pubkey TEXT NOT NULL, created_at INTEGER NOT NULL, kind INTEGER NOT NULL,

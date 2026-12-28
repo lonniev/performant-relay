@@ -149,7 +149,7 @@ describe('management methods', () => {
   it('submits and reads the board through the operator-signed API', async () => {
     const db = await freshDb();
     expect((await call(db, 'supportedmethods', [])).result).toEqual(expect.arrayContaining(['leaderboard_submit', 'leaderboard_top']));
-    expect((await call(db, 'leaderboard_top', [])).result).toEqual({ board: [] });
+    expect((await call(db, 'leaderboard_top', [])).result).toEqual({ board: [], latest_race: null });
     const before = Math.floor(Date.now() / 1000);
     const out = await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)]]);
     expect(out.result.ranked).toEqual({ 'wss://a.example': 1 });
@@ -158,5 +158,102 @@ describe('management methods', () => {
     ]);
     expect((await call(db, 'leaderboard_top', [])).result.board[0].recorded_at).toBeGreaterThanOrEqual(before);
     expect((await call(db, 'leaderboard_submit', ['npub1nothex', []])).error).toContain('submitter_pubkey');
+  });
+});
+
+describe('latest race snapshot', () => {
+  const operator = keypair();
+  const url = 'https://performant.tollbooth-dpyc.org/';
+  async function call(db: any, method: string, params: unknown[]) {
+    const body = JSON.stringify({ method, params });
+    const res = await handleManagement(new Request(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/nostr+json+rpc', Authorization: await nip98Header(operator.sk, url, 'POST', body) },
+      body,
+    }), { RELAY_DATABASE: db, OPERATOR_PUBKEY: operator.pk } as any, { relayMetrics: async () => ({}) });
+    return { status: res.status, body: (await res.json()) as any };
+  }
+  const snapshot = (race_id: string, relays = ['wss://performant.tollbooth-dpyc.org', 'wss://a.example']) => ({
+    race_id,
+    started_at: '2026-12-28T17:00:00+00:00',
+    pings: 5,
+    leader: relays[0],
+    relays: relays.map(u => ({ url: u, not_started: false, error: null, connect_ms: 12.3, read_ms: 8.1, warmup: null, pings: [] })),
+  });
+  const latestRows = (db: any) => db.raw.prepare('SELECT id, recorded_at FROM race_latest').all();
+
+  it('answers latest_race null until a race with a snapshot is submitted', async () => {
+    const db = await freshDb();
+    expect((await call(db, 'leaderboard_top', [])).body.result.latest_race).toBeNull();
+    // An older MCP submits without a snapshot: the board changes, the latest race does not.
+    expect((await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)]])).body.result.ranked).toEqual({ 'wss://a.example': 1 });
+    expect((await call(db, 'leaderboard_top', [])).body.result.latest_race).toBeNull();
+  });
+
+  it('stores the snapshot beside the results and returns it whole from leaderboard_top', async () => {
+    const db = await freshDb();
+    const race = snapshot('race-1');
+    const out = await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)], race]);
+    expect(out.body.result.ranked).toEqual({ 'wss://a.example': 1 });
+    const top = (await call(db, 'leaderboard_top', [])).body.result;
+    expect(top.latest_race).toEqual(race);
+    expect(top.board).toHaveLength(1);
+    expect(latestRows(db)).toHaveLength(1);
+  });
+
+  it('keeps only the most recent race, replacing the previous snapshot', async () => {
+    const db = await freshDb();
+    await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)], snapshot('race-1')]);
+    await call(db, 'leaderboard_submit', [bob, [clean('wss://a.example', 90)], snapshot('race-2')]);
+    expect((await call(db, 'leaderboard_top', [])).body.result.latest_race.race_id).toBe('race-2');
+    expect(latestRows(db)).toHaveLength(1);
+  });
+
+  it('stores a race where no lane was eligible, leaving the leaderboard as it was', async () => {
+    const db = await freshDb();
+    await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)], snapshot('race-1')]);
+    const failed = { ...snapshot('race-2'), leader: null };
+    const out = await call(db, 'leaderboard_submit', [bob, [], failed]);
+    expect(out.body.result).toEqual({ board: [expect.objectContaining({ relay_url: 'wss://a.example', p50_ms: 80 })], ranked: {} });
+    expect((await call(db, 'leaderboard_top', [])).body.result.latest_race).toEqual(failed);
+    // Without a snapshot, empty results are refused exactly as before.
+    expect((await call(db, 'leaderboard_submit', [bob, []])).body.error).toContain('1 to 6');
+  });
+
+  it('refuses a snapshot that is not an object or is larger than 64 KB, storing nothing', async () => {
+    const db = await freshDb();
+    for (const bad of ['text', 42, ['a'], true]) {
+      expect((await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)], bad])).body.error).toContain('must be an object');
+    }
+    const huge = { ...snapshot('race-huge'), pad: 'x'.repeat(64 * 1024) };
+    expect((await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)], huge])).body.error).toContain('at most 65536 bytes');
+    expect(rows(db)).toEqual([]);
+    expect(latestRows(db)).toEqual([]);
+  });
+
+  it('accepts a request carrying a large snapshot, which the old 16 KB body limit would have refused', async () => {
+    const db = await freshDb();
+    const big = { ...snapshot('race-big'), pad: 'x'.repeat(30 * 1024) };
+    const out = await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)], big]);
+    expect(out.status).toBe(200);
+    expect((await call(db, 'leaderboard_top', [])).body.result.latest_race.race_id).toBe('race-big');
+  });
+
+  it('does not replace the latest race when the results are refused', async () => {
+    const db = await freshDb();
+    await call(db, 'leaderboard_submit', [alice, [clean('wss://a.example', 80)], snapshot('race-1')]);
+    const out = await call(db, 'leaderboard_submit', [bob, [{ ...clean('wss://b.example', 80), attempted: 7 }], snapshot('race-2')]);
+    expect(out.body.error).toContain('attempted');
+    expect((await call(db, 'leaderboard_top', [])).body.result.latest_race.race_id).toBe('race-1');
+  });
+
+  it('creates race_latest from migration 0004, which is safe to apply twice', async () => {
+    const { readFileSync } = await import('node:fs');
+    const db = makeD1();
+    const sql = readFileSync(new URL('../migrations/0004_race_latest.sql', import.meta.url), 'utf8');
+    db.raw.exec(sql);
+    db.raw.exec(sql);
+    await ensureSchema(db);
+    expect(latestRows(db)).toEqual([]);
   });
 });

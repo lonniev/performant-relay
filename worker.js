@@ -2868,8 +2868,39 @@ var MAX_URL_LENGTH = 200;
 var LEADERBOARD_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS race_leaderboard (
     relay_url TEXT PRIMARY KEY, p50_ms REAL NOT NULL, pings INTEGER NOT NULL,
-    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`
+    submitter_pubkey TEXT NOT NULL, recorded_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS race_latest (
+    id INTEGER PRIMARY KEY CHECK (id = 1), snapshot_json TEXT NOT NULL, recorded_at INTEGER NOT NULL)`
 ];
+var MAX_SNAPSHOT_BYTES = 64 * 1024;
+function checkSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return { error: "race snapshot must be an object" };
+  const json = JSON.stringify(raw);
+  if (new TextEncoder().encode(json).byteLength > MAX_SNAPSHOT_BYTES) {
+    return { error: `race snapshot must be at most ${MAX_SNAPSHOT_BYTES} bytes of JSON` };
+  }
+  return json;
+}
+__name(checkSnapshot, "checkSnapshot");
+async function saveLatestRace(db, json, now) {
+  await db.prepare(
+    `INSERT INTO race_latest (id, snapshot_json, recorded_at) VALUES (1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET snapshot_json = excluded.snapshot_json, recorded_at = excluded.recorded_at`
+  ).bind(json, now).run();
+}
+__name(saveLatestRace, "saveLatestRace");
+async function latestRace(db) {
+  const row = await db.prepare("SELECT snapshot_json FROM race_latest WHERE id = 1").first();
+  if (!row)
+    return null;
+  try {
+    return JSON.parse(row.snapshot_json);
+  } catch {
+    return null;
+  }
+}
+__name(latestRace, "latestRace");
 function normalizeRelayUrl(value) {
   if (typeof value !== "string" || value.length > MAX_URL_LENGTH)
     return null;
@@ -4650,7 +4681,7 @@ __name(verifyNip98, "verifyNip98");
 
 // src/management.ts
 var NIP86_CONTENT_TYPE = "application/nostr+json+rpc";
-var MAX_BODY_BYTES = 16 * 1024;
+var MAX_BODY_BYTES = 96 * 1024;
 var MANAGEMENT_METHODS = [
   "supportedmethods",
   "credit_account",
@@ -4826,11 +4857,23 @@ async function dispatch(method, params, db, now, deps) {
       const submitter = pubkeyParam(params, 0, "submitter_pubkey");
       if (isErr(submitter))
         return submitter;
-      const r = await submitResults(db, submitter, params[1], now);
-      return r.ok ? { result: { board: r.board, ranked: r.ranked } } : { error: r.error };
+      const snapshot = params[2] === void 0 || params[2] === null ? null : checkSnapshot(params[2]);
+      if (snapshot !== null && typeof snapshot !== "string")
+        return snapshot;
+      const results = params[1];
+      if (snapshot !== null && Array.isArray(results) && results.length === 0) {
+        await saveLatestRace(db, snapshot, now);
+        return { result: { board: await topLeaderboard(db, now), ranked: {} } };
+      }
+      const r = await submitResults(db, submitter, results, now);
+      if (!r.ok)
+        return { error: r.error };
+      if (snapshot !== null)
+        await saveLatestRace(db, snapshot, now);
+      return { result: { board: r.board, ranked: r.ranked } };
     }
     case "leaderboard_top":
-      return { result: { board: await topLeaderboard(db, now) } };
+      return { result: { board: await topLeaderboard(db, now), latest_race: await latestRace(db) } };
     default:
       return { error: `unsupported method: ${method}` };
   }
